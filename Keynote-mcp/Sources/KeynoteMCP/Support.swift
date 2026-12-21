@@ -92,7 +92,10 @@ enum Paths {
     static func output(_ p: String, ext: String? = nil) throws -> String {
         var n = normalize(p)
         if let ext, (n as NSString).pathExtension.lowercased() != ext { n += ".\(ext)" }
-        try FileManager.default.createDirectory(atPath: (n as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let dir = (n as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // Keynote hangs on a save dialog for an unwritable folder, so refuse up front
+        if !FileManager.default.isWritableFile(atPath: dir) { throw KeynoteMCPError("The folder '\(dir)' is not writable. Choose another output_path (for example inside your home folder).") }
         return n
     }
 }
@@ -177,6 +180,17 @@ enum Prelude {
                 error "No layout named '" & nm & "'. Available: " & (names as text)
             end tell
         end kn_layout
+
+        on kn_sweep()
+            -- close leftover import documents created by this server (their names start with kmcp-); never touches user documents
+            tell \(KeynoteApp.ref)
+                repeat with i from (count of documents) to 1 by -1
+                    try
+                        if (name of document i) starts with "kmcp-" then close document i saving no
+                    end try
+                end repeat
+            end tell
+        end kn_sweep
 
         on kn_front()
             tell \(KeynoteApp.ref)

@@ -199,7 +199,7 @@ enum ToolDefinitions {
 
         Tool(
             name: ToolName.addVideo,
-            description: "Add a video file (MOV, MP4) to a slide with optional position, size, and playback settings. Supports autoplay and loop. NOTE: USDZ/3D objects cannot be added via AppleScript — use add_3d_object for those.",
+            description: "Add a video file (.mov, .mp4, .m4v) to a slide at a position and size, optionally looping and with a set volume. Keynote cannot set autoplay by script (the movie starts on click). For 3D objects use add_3d_object.",
             inputSchema: schema(
                 properties: [
                     "document_path": stringProp("Full POSIX path to the .key file"),
@@ -209,8 +209,9 @@ enum ToolDefinitions {
                     "y": numberProp("Y position in points from the top edge (default: 90)"),
                     "width": numberProp("Width in points (default: 960)"),
                     "height": numberProp("Height in points (default: 540)"),
-                    "autoplay": stringProp("Whether to autoplay when slide is shown: 'true' or 'false' (default: false)"),
-                    "loop": stringProp("Whether to loop the video: 'true' or 'false' (default: false)")
+                    "autoplay": stringProp("Not supported by Keynote scripting; accepted but ignored (a note is returned)."),
+                    "loop": stringProp("true to loop the video (default false)."),
+                    "volume": numberProp("0 to 100 (default: the file's own volume).")
                 ],
                 required: ["document_path", "slide_index", "video_path"]
             )

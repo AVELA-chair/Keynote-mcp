@@ -30,7 +30,7 @@ struct PPTXWriter {
 
         var ct = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="gif" ContentType="image/gif"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
         """
         for s in deck.slides { ct += "<Override PartName=\"/ppt/slides/slide\(s.index).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>" }
         ct += "</Types>"
@@ -56,7 +56,7 @@ struct PPTXWriter {
         zip.add("ppt/theme/theme1.xml", Self.theme(deck.theme))
 
         for s in deck.slides {
-            var ctx = SlideCtx(imageNames: imageNames)
+            var ctx = SlideCtx(imageNames: imageNames, meta: images)
             let xml = slideXML(s, &ctx)
             zip.add("ppt/slides/slide\(s.index).xml", xml)
             var rels = "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
@@ -67,7 +67,7 @@ struct PPTXWriter {
     }
 
     // MARK: slide
-    struct SlideCtx { var imageNames: [String: String]; var nextId = 2; var rels: [(String, String)] = []; var relCount = 1
+    struct SlideCtx { var imageNames: [String: String]; var meta: [String: Imaging.Output] = [:]; var nextId = 2; var rels: [(String, String)] = []; var relCount = 1
         mutating func id() -> Int { nextId += 1; return nextId }
         mutating func rel(_ target: String) -> String { relCount += 1; let r = "rId\(relCount)"; rels.append((r, target)); return r } }
 
@@ -116,7 +116,13 @@ struct PPTXWriter {
             guard let file = ctx.imageNames[n.path] else { break }
             let rid = ctx.rel(file)
             let id = ctx.id()
-            out += "<p:pic><p:nvPicPr><p:cNvPr id=\"\(id)\" name=\"\(name)\" descr=\"\(esc(n.alt ?? ""))\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"\(rid)\">\(n.opacity < 1 ? "<a:alphaModFix amt=\"\(Int(n.opacity * 100_000))\"/>" : "")</a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>\(xfrm(n.frame))<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>\(n.shadow ? shadowXML() : "")</p:spPr></p:pic>"
+            let m = ctx.meta[n.path]
+            var fr = n.frame
+            if let m, m.animated { fr = Rect(x: n.frame.x + m.inner.x * n.frame.w, y: n.frame.y + m.inner.y * n.frame.h, w: m.inner.w * n.frame.w, h: m.inner.h * n.frame.h) }
+            let src = (m?.animated == true && (m!.crop.l + m!.crop.t + m!.crop.r + m!.crop.b) > 0) ? "<a:srcRect l=\"\(Int(m!.crop.l * 100_000))\" t=\"\(Int(m!.crop.t * 100_000))\" r=\"\(Int(m!.crop.r * 100_000))\" b=\"\(Int(m!.crop.b * 100_000))\"/>" : ""
+            var geom = "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>"
+            if let m, m.animated, m.radius > 0.5 { geom = "<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val \(Int(min(50_000, m.radius / max(1, min(fr.w, fr.h)) * 100_000)))\"/></a:avLst></a:prstGeom>" }
+            out += "<p:pic><p:nvPicPr><p:cNvPr id=\"\(id)\" name=\"\(name)\" descr=\"\(esc(n.alt ?? ""))\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"\(rid)\">\(n.opacity < 1 ? "<a:alphaModFix amt=\"\(Int(n.opacity * 100_000))\"/>" : "")</a:blip>\(src)<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>\(xfrm(fr))\(geom)\(n.shadow ? shadowXML() : "")</p:spPr></p:pic>"
         case "text", "shape", "stack", "grid", "layer", "spacer":
             let isTextBox = n.type == "text" && !hasVisual(n)
             if n.text != nil || hasVisual(n) {

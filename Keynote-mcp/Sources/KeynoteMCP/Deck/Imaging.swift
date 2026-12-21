@@ -5,11 +5,36 @@ import UniformTypeIdentifiers
 
 /// Renders pictures exactly as placed: cover-cropped or contained, with real rounded corners.
 enum Imaging {
-    struct Output { var data: Data; var ext: String }
+    struct Output {
+        var data: Data; var ext: String
+        var animated = false
+        var crop = (l: 0.0, t: 0.0, r: 0.0, b: 0.0)        // fractions of the source cropped away (cover)
+        var inner = (x: 0.0, y: 0.0, w: 1.0, h: 1.0)       // fractions of the frame the picture occupies (contain)
+        var radius = 0.0                                   // corner radius in points
+    }
+
+    /// Animated GIFs are embedded untouched (re-rendering would flatten them to the first frame); the picture shape does the crop and rounding.
+    private static func animatedGIF(_ src: CGImageSource, url: URL, frameW: Double, frameH: Double, fit: String, focus: (x: Double, y: Double), radius: Double) throws -> Output? {
+        guard (CGImageSourceGetType(src) as String?) == UTType.gif.identifier, CGImageSourceGetCount(src) > 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let iw = props[kCGImagePropertyPixelWidth] as? Double, let ih = props[kCGImagePropertyPixelHeight] as? Double, iw > 0, ih > 0 else { return nil }
+        var o = Output(data: try Data(contentsOf: url), ext: "gif", animated: true)
+        let fa = frameW / max(1, frameH), ia = iw / ih
+        if fit == "contain" {
+            if ia > fa { let h = fa / ia; o.inner = (0, (1 - h) / 2, 1, h) } else { let w = ia / fa; o.inner = ((1 - w) / 2, 0, w, 1) }
+            o.radius = min(radius, min(o.inner.w * frameW, o.inner.h * frameH) / 2)
+        } else {
+            if ia > fa { let total = 1 - fa / ia; o.crop = (total * focus.x, 0, total * (1 - focus.x), 0) }
+            else { let total = 1 - ia / fa; o.crop = (0, total * focus.y, 0, total * (1 - focus.y)) }
+            o.radius = min(radius, min(frameW, frameH) / 2)
+        }
+        return o
+    }
 
     static func render(path: String, frameW: Double, frameH: Double, fit: String, focus: (x: Double, y: Double), radius: Double) throws -> Output {
         let url = URL(fileURLWithPath: path)
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw KeynoteMCPError("Can't read image: \(path)") }
+        if let gif = try animatedGIF(src, url: url, frameW: frameW, frameH: frameH, fit: fit, focus: focus, radius: radius) { return gif }
         // target pixels: 2x the frame, long side capped for speed and file size
         let k = min(2.0, 2400 / max(frameW, frameH))
         let tw = max(2, Int((frameW * k).rounded())), th = max(2, Int((frameH * k).rounded()))

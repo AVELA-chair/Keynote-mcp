@@ -29,7 +29,8 @@ enum DesignTools {
     Nodes (type is inferred): 
      text   {"text":"Hello" | ["para 1","para 2"] | [[{"text":"a","color":"$accent","bold":true},{"text":" b"}]], "size":"title|heading|subtitle|body|label|caption|micro"|number, "weight":"bold","color":"$text","align":"left|center|right","valign":"top|middle|bottom","font":"heading|body|Name","lineHeight":1.1,"tracking":2,"upper":true,"autofit":true,"maxLines":2}
      shape  {"shape":"rect|roundRect|ellipse|pill|circle","fill":"$surface"|{gradient},"stroke":"$line","strokeWidth":1,"radius":24|"md","opacity":1,"shadow":true, "text":"label"}
-     image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}
+     image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}   (animated .gif files stay animated)
+     video  {"video":"/abs/clip.mp4","w":960,"loop":true,"volume":0}   (.mov/.mp4/.m4v; sized like an image by the clip's aspect ratio; starts on click, Keynote cannot script autoplay)
      stack  {"dir":"v|h","gap":16,"padding":[24,32],"align":"stretch","justify":"between","children":[...], plus shape styling: fill, stroke, radius, shadow}   (a card = a styled stack)
      grid   {"cols":3 | "minCell":320,"gap":24,"rowHeight":"fill"|number,"children":[...]}
      layer  {"children":[...]}   absolute positioning: children use x,y,w,h
@@ -127,6 +128,7 @@ enum DesignTools {
         tell \(KeynoteApp.ref)
             set old to my kn_find(\(AS.str(out)))
             if old is not missing value then close old saving no
+            my kn_sweep()
             open (POSIX file \(AS.str(prep.path)))
             set d to missing value
             repeat 200 times
@@ -137,16 +139,24 @@ enum DesignTools {
                 delay 0.1
             end repeat
             if d is missing value then error "Keynote refused this file even though it is a valid .pptx. Likely causes: a very new PowerPoint-only feature, a password, or a corrupt embedded video or font. Try re-saving it from PowerPoint as .pptx (not Strict Open XML), or remove embedded media."
-            \(notesLines)
-            save d in POSIX file \(AS.str(out))
-            set d to my kn_find(\(AS.str(out)))
-            if d is missing value then set d to my kn_front()
-            set n to (count of slides of d) as text
-            \(keep ? "" : "close d saving no")
-            return n
+            try
+                \(notesLines)
+                save d in POSIX file \(AS.str(out))
+                set d to my kn_find(\(AS.str(out)))
+                if d is missing value then set d to my kn_front()
+                set n to (count of slides of d) as text
+                \(keep ? "" : "close d saving no")
+                return n
+            on error em number en
+                try
+                    close d saving no
+                end try
+                error em number en
+            end try
         end tell
         """
-        let n = try AppleScriptRunner.run(script, timeout: 120)
+        let n: String
+        do { n = try AppleScriptRunner.run(script, timeout: 120) } catch { DeckBuilder.sweepQuietly(); throw error }
         var msg = "Converted to \(out) (\(n) slides)"
         if prep.strippedNotes { msg += "; speaker notes restored on \(prep.notes.count) slide(s)" }
         return msg
