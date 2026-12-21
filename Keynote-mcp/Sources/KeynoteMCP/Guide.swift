@@ -118,7 +118,7 @@ enum CLI {
             out("keynote-mcp \(Guide.version) setup\n")
             out("Step 1 of 2: asking macOS for permission to control Keynote. If a dialog appears, click OK.")
             out(DesignTools.doctor())
-            out("\nStep 2 of 2: connect an AI client. Run ./install.sh to register with every client found on this Mac,")
+            out("\nStep 2 of 2: connect an AI client. Run ./install.sh to connect every agent found on this Mac (see docs/CONNECT.md),")
             out("or paste this into any MCP client's config:\n")
             out(config(for: "generic"))
         case "--print-config": out(config(for: args.count > 2 ? args[2] : "generic"))

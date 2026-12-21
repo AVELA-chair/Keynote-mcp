@@ -8,11 +8,28 @@ cd Keynote-mcp
 ./install.sh
 ```
 
-That builds the server, asks macOS for permission to control Keynote, and connects every AI client it finds (Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, Codex, VS Code). Restart the client and ask:
+That builds the server, asks macOS for permission to control Keynote, and connects every agent it finds. Restart the agent and ask:
 
 > Use keynote-mcp to design a 6-slide deck about how solar co-ops work.
 
 Needs macOS 13+, Keynote, and Xcode command line tools (`xcode-select --install`). Works with the free Keynote and with Keynote Creator Studio.
+
+## Connect your agent
+
+`./install.sh` finds these and connects them for you. Manual commands are in **[docs/CONNECT.md](docs/CONNECT.md)**.
+
+| Agent | One-line connect |
+|---|---|
+| Claude Code | `claude mcp add --scope user keynote-mcp -- ~/.local/bin/keynote-mcp` |
+| Claude Desktop, Cursor, Windsurf, Gemini CLI | `./install.sh` (edits their `mcpServers` config) |
+| Codex CLI | `./install.sh` (adds `[mcp_servers.keynote-mcp]` to `~/.codex/config.toml`) |
+| Pi | `pi mcp add keynote-mcp -- ~/.local/bin/keynote-mcp` (Pi 0.99+), or `pi install npm:pi-mcp-adapter` then `./install.sh --client pi` |
+| Hermes Agent | `./install.sh --client hermes` (edits `~/.hermes/config.yaml`), then `/reload-mcp` |
+| OpenClaw | `openclaw mcp set keynote-mcp '{"command":"~/.local/bin/keynote-mcp","args":[]}'` |
+| OpenCode, GitHub Copilot CLI, VS Code | `./install.sh` |
+| Zed, Goose, Cline, any other MCP agent | Add a stdio server: command `~/.local/bin/keynote-mcp`, no arguments (see docs/CONNECT.md) |
+
+Remove everything with `./install.sh --uninstall`. Check a connection with `keynote-mcp --doctor`.
 
 ## What makes it different
 

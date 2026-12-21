@@ -3,7 +3,7 @@
 #   ./install.sh                  do everything
 #   ./install.sh --dry-run        show what would change, change nothing
 #   ./install.sh --uninstall      remove the connections and the binary
-#   ./install.sh --client cursor  only that client (claude-code, claude-desktop, cursor, windsurf, gemini, codex, vscode)
+#   ./install.sh --client cursor  only that client (claude-code, claude-desktop, cursor, windsurf, gemini, codex, vscode, pi, hermes, openclaw, opencode, copilot)
 #   ./install.sh --prefix DIR     install the binary under DIR/bin (default ~/.local)
 #   ./install.sh --no-build       reuse an existing build
 set -euo pipefail
@@ -31,19 +31,21 @@ want() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
 
 [ "$(uname)" = "Darwin" ] || { bad "keynote-mcp needs macOS (it controls Keynote)."; exit 1; }
 
-# Edit a JSON config that has an "mcpServers" map. Adds or removes our entry, keeps everything else, backs up first.
-json_edit() { # file action(add|remove)
-  python3 - "$1" "$2" "$BIN" "$NAME" "$DRY" <<'PY'
+# Edit a JSON config that holds a map of servers (default key "mcpServers"). Adds or removes our entry,
+# keeps everything else, backs up first. Optional 3rd/4th args: map key and the entry as JSON.
+json_edit() { # file action(add|remove) [key] [entry-json]
+  python3 - "$1" "$2" "$BIN" "$NAME" "$DRY" "${3:-mcpServers}" "${4:-}" <<'PY'
 import json, os, shutil, sys, time
-path, action, binp, name, dry = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] == "1"
+path, action, binp, name, dry, key, entry = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] == "1", sys.argv[6], sys.argv[7]
+entry = json.loads(entry) if entry else {"command": binp, "args": []}
 data = {}
 if os.path.exists(path):
     try: data = json.load(open(path))
-    except Exception as e: print(f"  ✗ {path} is not valid JSON ({e}); left untouched"); sys.exit(1)
-servers = data.setdefault("mcpServers", {})
+    except Exception as e: print(f"  ✗ {path} is not valid JSON ({e}); left untouched. Add it by hand: see docs/CONNECT.md"); sys.exit(1)
+servers = data.setdefault(key, {})
 if action == "add":
-    if servers.get(name, {}).get("command") == binp: print("  - already connected"); sys.exit(0)
-    servers[name] = {"command": binp, "args": []}
+    if servers.get(name) == entry: print("  - already connected"); sys.exit(0)
+    servers[name] = entry
 else:
     if name not in servers: print("  - not connected"); sys.exit(0)
     del servers[name]
@@ -53,6 +55,41 @@ if os.path.exists(path): shutil.copy(path, f"{path}.bak.{int(time.time())}")
 json.dump(data, open(path, "w"), indent=2)
 print(f"  ✓ {'connected' if action == 'add' else 'disconnected'}: {path}")
 PY
+}
+
+# Hermes keeps MCP servers in YAML (~/.hermes/config.yaml, key mcp_servers). Edit as text, no YAML library needed.
+yaml_edit() { # add|remove
+  local f="$HOME/.hermes/config.yaml"
+  if [ "$1" = add ]; then
+    if [ -f "$f" ] && grep -q "^  $NAME:" "$f"; then skip "Hermes: already connected"; return; fi
+    if [ -f "$f" ] && grep -Eq "^mcp_servers:[[:space:]]*(\{\}|\[\])" "$f"; then bad "Hermes: mcp_servers is written inline in $f. Add the entry by hand (docs/CONNECT.md)"; return; fi
+    if [ $DRY -eq 1 ]; then echo "  [dry-run] would add $NAME under mcp_servers in $f"; return; fi
+    mkdir -p "$(dirname "$f")"; [ -f "$f" ] && cp "$f" "$f.bak.$(date +%s)"
+    python3 - "$f" "$NAME" "$BIN" <<'PY'
+import os, re, sys
+p, name, binp = sys.argv[1:4]
+block = f"  {name}:\n    command: \"{binp}\"\n    args: []\n"
+s = open(p).read() if os.path.exists(p) else ""
+if re.search(r"^mcp_servers:\s*$", s, re.M):
+    s = re.sub(r"^(mcp_servers:\s*\n)", lambda m: m.group(1) + block, s, count=1, flags=re.M)
+else:
+    s = s.rstrip("\n") + ("\n\n" if s.strip() else "") + "mcp_servers:\n" + block
+open(p, "w").write(s)
+PY
+    ok "Hermes: connected ($f). In a running chat use /reload-mcp"
+  else
+    [ -f "$f" ] && grep -q "^  $NAME:" "$f" || { skip "Hermes: not connected"; return; }
+    if [ $DRY -eq 1 ]; then echo "  [dry-run] would remove $NAME from $f"; return; fi
+    cp "$f" "$f.bak.$(date +%s)"
+    python3 - "$f" "$NAME" <<'PY'
+import re, sys
+p, n = sys.argv[1:3]
+s = open(p).read()
+s = re.sub(r"^  %s:\n(?:    .*\n)+" % re.escape(n), "", s, flags=re.M)
+open(p, "w").write(s)
+PY
+    ok "Hermes: disconnected"
+  fi
 }
 
 toml_edit() { # codex config.toml
@@ -91,11 +128,34 @@ connect_all() { # action
   if want windsurf && [ -d "$HOME/.codeium/windsurf" ]; then found=1; echo "Windsurf"; json_edit "$HOME/.codeium/windsurf/mcp_config.json" "$a"; fi
   if want gemini && [ -d "$HOME/.gemini" ]; then found=1; echo "Gemini CLI"; json_edit "$HOME/.gemini/settings.json" "$a"; fi
   if want codex && [ -d "$HOME/.codex" ]; then found=1; toml_edit "$a"; fi
+  if want pi && { command -v pi >/dev/null 2>&1 || [ -d "$HOME/.pi" ]; }; then found=1; echo "Pi"
+    pv=""; command -v pi >/dev/null 2>&1 && pv="$(pi --version 2>/dev/null | head -1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+    # Pi 0.99+ has MCP built in. Older Pi would treat "mcp" as a chat message, so only read its version, never probe.
+    if [ -n "$pv" ] && [ "$(printf '%s\n0.99.0\n' "$pv" | sort -V | head -1)" = "0.99.0" ]; then
+      if [ $DRY -eq 1 ]; then echo "  [dry-run] pi mcp $([ "$a" = add ] && echo "add $NAME -- $BIN" || echo "remove $NAME")"
+      elif [ "$a" = add ]; then pi mcp remove "$NAME" >/dev/null 2>&1 || true; pi mcp add "$NAME" -- "$BIN" >/dev/null 2>&1 && ok "Pi (built-in MCP)" || bad "Pi: run  pi mcp add $NAME -- $BIN"
+      else pi mcp remove "$NAME" >/dev/null 2>&1 && ok "Pi" || skip "Pi: not connected"; fi
+    else
+      json_edit "$HOME/.pi/agent/mcp.json" "$a"
+      [ "$a" = add ] && skip "This Pi has no built-in MCP. Install the adapter once:  pi install npm:pi-mcp-adapter   (then /reload in Pi)"
+    fi
+  fi
+  if want hermes && [ -d "$HOME/.hermes" ]; then found=1; echo "Hermes"; yaml_edit "$a"; fi
+  if want openclaw && command -v openclaw >/dev/null 2>&1; then found=1; echo "OpenClaw"
+    if [ $DRY -eq 1 ]; then echo "  [dry-run] openclaw mcp $([ "$a" = add ] && echo "set $NAME <json>" || echo "unset $NAME")"
+    elif [ "$a" = add ]; then openclaw mcp set "$NAME" "{\"command\":\"$BIN\",\"args\":[]}" >/dev/null 2>&1 && ok "OpenClaw" || bad "OpenClaw: run  openclaw mcp set $NAME '{\"command\":\"$BIN\",\"args\":[]}'"
+    else openclaw mcp unset "$NAME" >/dev/null 2>&1 && ok "OpenClaw: disconnected" || skip "OpenClaw: not connected (or remove it in Settings > MCP)"; fi
+  fi
+  if want opencode && { command -v opencode >/dev/null 2>&1 || [ -d "$HOME/.config/opencode" ]; }; then found=1; echo "OpenCode"
+    json_edit "$HOME/.config/opencode/opencode.json" "$a" mcp "{\"type\":\"local\",\"command\":[\"$BIN\"],\"enabled\":true}"; fi
+  if want copilot && [ -d "$HOME/.copilot" ]; then found=1; echo "GitHub Copilot CLI"
+    json_edit "$HOME/.copilot/mcp-config.json" "$a" mcpServers "{\"type\":\"local\",\"command\":\"$BIN\",\"args\":[],\"tools\":[\"*\"]}"; fi
   if want vscode && command -v code >/dev/null 2>&1 && [ "$a" = add ]; then found=1
     if [ $DRY -eq 1 ]; then echo "  [dry-run] code --add-mcp ($NAME)"
     else code --add-mcp "{\"name\":\"$NAME\",\"command\":\"$BIN\",\"args\":[]}" >/dev/null 2>&1 && ok "VS Code" || skip "VS Code: could not register (add it from the MCP view)"; fi
   fi
-  [ $found -eq 1 ] || skip "No supported client found. Any MCP client works: run  $BIN --print-config  and paste it into the client's MCP settings."
+  [ $found -eq 1 ] || skip "No supported agent found. Any MCP agent works: see docs/CONNECT.md, or run  $BIN --print-config  and paste it into the agent's MCP settings."
+  [ "$a" = add ] && echo "  Not auto-detected (Zed, Goose, Cline, Amp, others): follow docs/CONNECT.md" || true
 }
 
 if [ $UNINSTALL -eq 1 ]; then
