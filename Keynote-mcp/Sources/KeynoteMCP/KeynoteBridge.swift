@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 // MARK: - AppleScript Error
 
@@ -17,36 +18,72 @@ enum AppleScriptError: Error, LocalizedError {
 // MARK: - AppleScript Runner
 
 struct AppleScriptRunner {
-    /// Runs an AppleScript with a timeout, returning the string result.
-    /// Throws if the script fails or if Keynote blocks (e.g. shows a dialog) beyond the timeout.
+    /// One script at a time: Keynote (and its UI) can't safely interleave requests.
+    private static let lock = NSLock()
+
+    /// Runs an AppleScript with a hard timeout, returning the string result.
+    /// The shared handlers (kn_open, kn_find, kn_front) are prepended to every script.
     @discardableResult
     static func run(_ script: String, timeout: TimeInterval = 30) throws -> String {
-        var result: String?
-        var thrownError: Error?
-        let semaphore = DispatchSemaphore(value: 0)
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            var errorDict: NSDictionary?
-            let appleScript = NSAppleScript(source: script)
-            if let descriptor = appleScript?.executeAndReturnError(&errorDict) {
-                result = descriptor.stringValue ?? ""
-            } else {
-                let message = (errorDict?[NSAppleScript.errorMessage] as? String)
-                    ?? (errorDict?.description)
-                    ?? "Unknown AppleScript error"
-                thrownError = AppleScriptError.executionFailed(message)
-            }
-            semaphore.signal()
+        lock.lock(); defer { lock.unlock() }
+        guard KeynoteApp.installed else {
+            throw KeynoteMCPError("Keynote (\(KeynoteApp.bundleID)) is not installed. Set KEYNOTE_MCP_APP=free|creator|<bundle id> to choose another.")
         }
+        let full = Prelude.source + "\n\n" + script + "\n"
 
-        guard semaphore.wait(timeout: .now() + timeout) != .timedOut else {
+        // Run through /usr/bin/osascript: a separate process we can kill on timeout,
+        // and one macOS already trusts to send Apple events (an in-process NSAppleScript can hang forever).
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("keynote-mcp-\(UUID().uuidString).applescript")
+        try full.write(to: tmp, atomically: true, encoding: .utf8)
+        if ProcessInfo.processInfo.environment["KEYNOTE_MCP_DEBUG"] != nil { try? full.write(toFile: "/tmp/keynote-mcp-last.applescript", atomically: true, encoding: .utf8) }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = [tmp.path]
+        let outPipe = Pipe(), errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        try proc.run()
+
+        // Drain pipes on background threads so a chatty script can't fill the buffer and stall.
+        final class Box: @unchecked Sendable { var out = Data(); var err = Data() }
+        let box = Box()
+        let g = DispatchGroup()
+        g.enter(); DispatchQueue.global().async { box.out = outPipe.fileHandleForReading.readDataToEndOfFile(); g.leave() }
+        g.enter(); DispatchQueue.global().async { box.err = errPipe.fileHandleForReading.readDataToEndOfFile(); g.leave() }
+
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            proc.terminate()
+            _ = done.wait(timeout: .now() + 3)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
             throw AppleScriptError.executionFailed(
-                "Keynote did not respond within \(Int(timeout))s — it may be showing a dialog. Check the screen and dismiss any open dialogs, then retry."
+                "Keynote did not respond within \(Int(timeout))s. It may be showing a dialog (missing fonts, a password, a save prompt) or waiting for a macOS permission. Dismiss it and retry."
             )
         }
+        g.wait()
+        let stdout = String(data: box.out, encoding: .utf8) ?? ""
+        let stderr = String(data: box.err, encoding: .utf8) ?? ""
+        if proc.terminationStatus != 0 {
+            throw AppleScriptError.executionFailed(friendly(stderr))
+        }
+        return stdout.hasSuffix("\n") ? String(stdout.dropLast()) : stdout
+    }
 
-        if let error = thrownError { throw error }
-        return result ?? ""
+    /// Turn the common raw AppleScript errors into something actionable.
+    private static func friendly(_ stderr: String) -> String {
+        let msg = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        func has(_ n: Int) -> Bool { msg.contains("(\(n))") }
+        if has(-1743) || has(-1744) {
+            return "macOS blocked control of Keynote. Open System Settings > Privacy & Security > Automation and allow your terminal (or Claude) to control Keynote. (\(msg))"
+        }
+        if has(-600) || has(-10810) { return "Keynote is not running and could not be launched. (\(msg))" }
+        if has(-1728) || has(-1719) { return "Keynote could not find that slide, object or document. Check the slide and object numbers. (\(msg))" }
+        if has(-128) { return "The action was cancelled in Keynote." }
+        if has(-1712) { return "Keynote took too long to answer an Apple event. (\(msg))" }
+        return msg.isEmpty ? "Unknown AppleScript error" : msg
     }
 }
 
@@ -66,16 +103,16 @@ enum KeynoteBridge {
 
         let themeLine: String
         if let theme = theme, !theme.isEmpty {
-            themeLine = "set the document theme of newDoc to theme \"\(theme)\""
+            themeLine = "set the document theme of newDoc to theme \(AS.str(theme))"
         } else {
             themeLine = ""
         }
 
         let script = """
-        tell application "Keynote"
-            set newDoc to make new document with properties {name:"\(title)"}
+        tell \(KeynoteApp.ref)
+            set newDoc to make new document with properties {name:\(AS.str(title))}
             \(themeLine)
-            save newDoc in POSIX file "\(outputPath)"
+            save newDoc in POSIX file \(AS.str(outputPath))
             return POSIX path of (file of newDoc as alias)
         end tell
         """
@@ -86,17 +123,17 @@ enum KeynoteBridge {
     /// Add a slide at a given position (1-based). Layout can be "Title & Content", "Blank", etc.
     static func addSlide(documentPath: String, position: Int?, layout: String?) throws -> String {
         let positionLine = position.map { "at slide \($0)" } ?? ""
-        let layoutLine = layout.map { "set base layout of newSlide to slide layout \"\($0)\"" } ?? ""
+        let layoutLine = layout.map { "set base layout of newSlide to slide layout \(AS.str($0))" } ?? ""
 
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set newSlide to make new slide \(positionLine)
                 \(layoutLine)
                 set slideIndex to slide number of newSlide
             end tell
-            save front document
+            save kDoc
             return slideIndex as text
         end tell
         """
@@ -108,20 +145,20 @@ enum KeynoteBridge {
     static func setSlideContent(documentPath: String, slideIndex: Int, title: String?, body: String?) throws -> String {
         var lines: [String] = []
         if let title = title {
-            lines.append("set object text of default title item of slide \(slideIndex) to \"\(title)\"")
+            lines.append("set object text of default title item of slide \(slideIndex) to \(AS.str(title))")
         }
         if let body = body {
-            lines.append("set object text of default body item of slide \(slideIndex) to \"\(body)\"")
+            lines.append("set object text of default body item of slide \(slideIndex) to \(AS.str(body))")
         }
         guard !lines.isEmpty else { return "Nothing to set" }
 
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 \(lines.joined(separator: "\n                "))
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -137,60 +174,113 @@ enum KeynoteBridge {
         x: Double?, y: Double?,
         width: Double?, height: Double?
     ) throws -> String {
-        let safeText = text.replacingOccurrences(of: "\\", with: "\\\\")
-                          .replacingOccurrences(of: "\"", with: "\\\"")
-                          .replacingOccurrences(of: "\n", with: "\" & return & \"")
+        let safeText = text
         let w = Int(width ?? 400)
         let h = Int(height ?? 100)
         let px = Int(x ?? 100)
         let py = Int(y ?? 100)
 
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     -- Create without position first; set text; then position (avoids auto-resize offset)
                     set tb to make new text item at end with properties {width:\(w), height:\(h)}
-                    set object text of tb to "\(safeText)"
+                    set object text of tb to \(AS.str(safeText))
                     set position of tb to {\(px), \(py)}
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
         return "Text box added to slide \(slideIndex) at (\(px), \(py))"
     }
 
-    /// Add an image to a slide from a file path.
+    /// Add an image to a slide. Keynote's scripting interface cannot create images (`make new image`
+    /// silently does nothing), so the picture goes through the clipboard and Edit > Paste, then the item
+    /// is verified, positioned and sized. The user's clipboard is saved and restored.
     static func addImage(
         documentPath: String,
         slideIndex: Int,
         imagePath: String,
         x: Double?, y: Double?,
-        width: Double?, height: Double?
+        width: Double?, height: Double?,
+        radius: Double? = nil,
+        fit: String? = nil
     ) throws -> String {
-        let posProps: String
-        if let x = x, let y = y, let w = width, let h = height {
-            posProps = "position:{x:\(Int(x)), y:\(Int(y))}, width:\(Int(w)), height:\(Int(h))"
-        } else {
-            posProps = "position:{x:100, y:100}"
-        }
+        let img = try Paths.existing(imagePath, what: "Image")
+        let doc = try Paths.existing(documentPath, what: "Presentation")
+        guard slideIndex >= 1 else { throw KeynoteMCPError("slide_index starts at 1.") }
 
+        // Pre-render when the caller wants an exact frame, crop mode or rounded corners.
+        var pngData: Data?
+        if let w = width, let h = height, w > 0, h > 0 {
+            let out = try Imaging.render(path: img, frameW: w, frameH: h, fit: (fit ?? "cover").lowercased(), focus: (0.5, 0.5), radius: radius ?? 0)
+            pngData = out.data
+        } else if let r = radius, r > 0 {
+            throw KeynoteMCPError("radius needs both width and height.")
+        }
+        let image: NSImage
+        if let d = pngData, let i = NSImage(data: d) { image = i }
+        else if let i = NSImage(contentsOfFile: img) { image = i }
+        else { throw KeynoteMCPError("Can't read image: \(imagePath)") }
+
+        // save the clipboard, put the picture on it, restore afterwards
+        let pb = NSPasteboard.general
+        let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+            item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+        }
+        defer {
+            pb.clearContents()
+            let items = saved.map { pairs -> NSPasteboardItem in
+                let it = NSPasteboardItem(); for (t, d) in pairs { it.setData(d, forType: t) }; return it
+            }
+            if !items.isEmpty { pb.writeObjects(items) }
+        }
+        pb.clearContents()
+        guard pb.writeObjects([image]) else { throw KeynoteMCPError("Could not place the image on the clipboard.") }
+
+        let geom = [
+            x.flatMap { px in y.map { py in "set position of itm to {\(AS.num(px)), \(AS.num(py))}" } },
+            width.map { "set width of itm to \(AS.num($0))" },
+            height.map { "set height of itm to \(AS.num($0))" }
+        ].compactMap { $0 }.joined(separator: "\n")
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
-                tell slide \(slideIndex)
-                    set img to make new image with properties {\(posProps)}
-                    set file of img to POSIX file "\(imagePath)"
+        tell \(KeynoteApp.ref)
+            activate
+            set kDoc to my kn_open(\(AS.str(doc)))
+            if \(slideIndex) > (count of slides of kDoc) then error "Slide \(slideIndex) does not exist (the deck has " & (count of slides of kDoc) & " slides)."
+            set current slide of kDoc to slide \(slideIndex) of kDoc
+            set n0 to count of iWork items of slide \(slideIndex) of kDoc
+        end tell
+        set ok to false
+        repeat 3 times
+            tell application "System Events"
+                tell (first process whose bundle identifier is "\(KeynoteApp.bundleID)")
+                    set frontmost to true
+                    click menu item "Paste" of menu "Edit" of menu bar 1
                 end tell
             end tell
-            save front document
+            repeat 25 times
+                delay 0.12
+                tell \(KeynoteApp.ref) to set n1 to count of iWork items of slide \(slideIndex) of kDoc
+                if n1 > n0 then
+                    set ok to true
+                    exit repeat
+                end if
+            end repeat
+            if ok then exit repeat
+        end repeat
+        if not ok then error "Keynote did not paste the image. Keep Keynote in front, and make sure your terminal has Accessibility permission (System Settings > Privacy & Security > Accessibility)."
+        tell \(KeynoteApp.ref)
+            set itm to iWork item n1 of slide \(slideIndex) of kDoc
+            \(geom)
+            save kDoc
         end tell
         """
-        try AppleScriptRunner.run(script)
+        try AppleScriptRunner.run(script, timeout: 40)
         return "Image added to slide \(slideIndex)"
     }
 
@@ -216,17 +306,17 @@ enum KeynoteBridge {
         let loopStr = loop ? "true" : "false"
 
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     set vid to make new movie with properties {\(posProps)}
-                    set file of vid to POSIX file "\(videoPath)"
+                    set file of vid to POSIX file \(AS.str(videoPath))
                     set autoplay of vid to \(autoplayStr)
                     set loop of vid to \(loopStr)
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -237,14 +327,14 @@ enum KeynoteBridge {
     /// Set the theme of an existing presentation.
     static func setTheme(documentPath: String, themeName: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            set document theme of front document to theme "\(themeName)"
-            save front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            set document theme of kDoc to theme \(AS.str(themeName))
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
-        return "Theme set to \"\(themeName)\""
+        return "Theme set to \(AS.str(themeName))"
     }
 
     // -------------------------------------------------------------------------
@@ -254,9 +344,9 @@ enum KeynoteBridge {
     /// Get high-level info about a presentation: slide count, theme, name.
     static func getPresentationInfo(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set docName to name
                 set slideCount to count of slides
                 set themeName to name of document theme
@@ -273,9 +363,9 @@ enum KeynoteBridge {
     /// List all slides with their index and title.
     static func listSlides(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set output to ""
                 repeat with i from 1 to count of slides
                     set s to slide i
@@ -297,9 +387,9 @@ enum KeynoteBridge {
     /// Get detailed content of a specific slide.
     static func getSlideContent(documentPath: String, slideIndex: Int) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     set titleText to ""
                     set bodyText to ""
@@ -327,8 +417,8 @@ enum KeynoteBridge {
     /// Open a Keynote file (brings it to front).
     static func openPresentation(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
             activate
         end tell
         """
@@ -339,20 +429,22 @@ enum KeynoteBridge {
     /// Start the slideshow for the front document.
     static func startSlideshow(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            start the front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            start the kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
         return "Slideshow started"
     }
 
-    /// Stop the running slideshow.
-    static func stopSlideshow() throws -> String {
+    /// Stop the running slideshow (of the given document, or the front one).
+    static func stopSlideshow(documentPath: String? = nil) throws -> String {
+        let docExpr = try documentPath.map { "my kn_open(\(AS.str(try Paths.existing($0, what: "Presentation"))))" } ?? "my kn_front()"
         let script = """
-        tell application "Keynote"
-            stop the front document
+        tell \(KeynoteApp.ref)
+            set kDoc to \(docExpr)
+            stop kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -366,13 +458,15 @@ enum KeynoteBridge {
         exportPath: String,
         format: String
     ) throws -> String {
+        let fmt = try AS.token(format, what: "export format", allowed: ["PDF", "Microsoft PowerPoint", "HTML", "QuickTime movie", "slide images", "Keynote 09"])
+        let out = try Paths.output(exportPath)
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            export front document to POSIX file "\(exportPath)" as \(format)
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            export kDoc to POSIX file \(AS.str(out)) as \(fmt)
         end tell
         """
-        try AppleScriptRunner.run(script)
+        try AppleScriptRunner.run(script, timeout: 120)
         return "Exported to \(exportPath) as \(format)"
     }
 
@@ -384,9 +478,9 @@ enum KeynoteBridge {
     /// Use this instead of calling get_slide_content N times — far faster.
     static func getAllSlides(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set slideCount to count of slides
                 set output to "slide_count:" & slideCount & "\n"
                 repeat with i from 1 to slideCount
@@ -426,7 +520,7 @@ enum KeynoteBridge {
     /// List all installed Keynote themes by name.
     static func listThemes() throws -> String {
         let script = """
-        tell application "Keynote"
+        tell \(KeynoteApp.ref)
             set output to ""
             repeat with t in themes
                 set output to output & name of t & "\n"
@@ -441,12 +535,12 @@ enum KeynoteBridge {
     /// Delete a slide at the given 1-based index.
     static func deleteSlide(documentPath: String, slideIndex: Int) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 delete slide \(slideIndex)
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -456,33 +550,29 @@ enum KeynoteBridge {
     /// Duplicate a slide at the given 1-based index.
     static func duplicateSlide(documentPath: String, slideIndex: Int) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
-                set newSlide to duplicate slide \(slideIndex)
-                return slide number of newSlide as text
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
+                if \(slideIndex) > (count of slides) or \(slideIndex) < 1 then error "Slide \(slideIndex) does not exist."
+                duplicate slide \(slideIndex) to after slide \(slideIndex)
             end tell
+            save kDoc
         end tell
         """
-        let newIndex = try AppleScriptRunner.run(script)
-        try AppleScriptRunner.run("""
-        tell application "Keynote"
-            save front document
-        end tell
-        """)
-        return "Slide \(slideIndex) duplicated as slide \(newIndex)"
+        try AppleScriptRunner.run(script)
+        return "Slide \(slideIndex) duplicated as slide \(slideIndex + 1)"
     }
 
     /// Set the presenter notes on a specific slide.
     static func setPresenterNotes(documentPath: String, slideIndex: Int, notes: String) throws -> String {
-        let escaped = notes.replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = notes
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
-                set presenter notes of slide \(slideIndex) to "\(escaped)"
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
+                set presenter notes of slide \(slideIndex) to \(AS.str(escaped))
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -502,12 +592,12 @@ enum KeynoteBridge {
         if let d = duration { props += ", transition duration:\(d)" }
         if let dir = direction { props += ", transition direction:\(dir)" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set transition properties of slide \(slideIndex) to {\(props)}
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -536,12 +626,12 @@ enum KeynoteBridge {
         if let v = height             { lines.append("set height to \(v)") }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 \(lines.joined(separator: "\n                "))
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -551,12 +641,12 @@ enum KeynoteBridge {
     /// Mark or unmark a slide as skipped.
     static func skipSlide(documentPath: String, slideIndex: Int, skip: Bool) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set skipped of slide \(slideIndex) to \(skip)
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -566,8 +656,9 @@ enum KeynoteBridge {
     /// Advance to the next slide during a running slideshow.
     static func showNextSlide(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            show next of front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc to show next
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -577,8 +668,9 @@ enum KeynoteBridge {
     /// Go back to the previous slide during a running slideshow.
     static func showPreviousSlide(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            show previous of front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc to show previous
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -587,12 +679,12 @@ enum KeynoteBridge {
 
     /// Bulk-create slides from a list of image file paths.
     static func makeImageSlides(documentPath: String, imagePaths: [String]) throws -> String {
-        let fileList = imagePaths.map { "POSIX file \"\($0)\"" }.joined(separator: ", ")
+        let fileList = imagePaths.map { "POSIX file \(AS.str(Paths.normalize($0)))" }.joined(separator: ", ")
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            make image slides from front document image files {\(fileList)}
-            save front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            make image slides from kDoc image files {\(fileList)}
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -615,14 +707,14 @@ enum KeynoteBridge {
         if let r = rotation      { lines.append("set rotation of item \(objectIndex) to \(r)") }
         guard !lines.isEmpty else { return "Nothing to change" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -644,23 +736,23 @@ enum KeynoteBridge {
         colorR: Int?, colorG: Int?, colorB: Int?
     ) throws -> String {
         var lines: [String] = []
-        if let f = fontName { lines.append("set font to \"\(f)\"") }
+        if let f = fontName { lines.append("set font to \(AS.str(f))") }
         if let s = fontSize { lines.append("set size to \(s)") }
         if let r = colorR, let g = colorG, let b = colorB {
             lines.append("set color to {\(r * 257), \(g * 257), \(b * 257)}")
         }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     tell object text of shape \(objectIndex)
                         \(lines.joined(separator: "\n                        "))
                     end tell
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -670,12 +762,12 @@ enum KeynoteBridge {
     /// Set the opacity (0–100) of an object on a slide.
     static func setObjectOpacity(documentPath: String, slideIndex: Int, objectIndex: Int, opacity: Int) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set opacity of item \(objectIndex) of slide \(slideIndex) to \(opacity)
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -693,14 +785,14 @@ enum KeynoteBridge {
         var lines = ["set reflection showing of item \(objectIndex) to \(showing)"]
         if let v = value { lines.append("set reflection value of item \(objectIndex) to \(v)") }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -718,14 +810,14 @@ enum KeynoteBridge {
         if let d = duration { props += ", transition duration:\(d)" }
         if let a = autoTransition { props += ", automatic transition:\(a)" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 repeat with s in slides
                     set transition properties of s to {\(props)}
                 end repeat
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -745,16 +837,16 @@ enum KeynoteBridge {
         column: Int,
         value: String
     ) throws -> String {
-        let valueExpr = Double(value) != nil ? value : "\"\(value.replacingOccurrences(of: "\"", with: "\\\""))\""
+        let valueExpr = Double(value) != nil ? value : AS.str(value)
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     set value of cell \(column) of row \(row) of table \(tableIndex) to \(valueExpr)
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -770,9 +862,9 @@ enum KeynoteBridge {
         column: Int
     ) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     return value of cell \(column) of row \(row) of table \(tableIndex) as text
                 end tell
@@ -794,7 +886,7 @@ enum KeynoteBridge {
         bgColorR: Int?, bgColorG: Int?, bgColorB: Int?
     ) throws -> String {
         var lines: [String] = []
-        if let f = fontName { lines.append("set font name of theRange to \"\(f)\"") }
+        if let f = fontName { lines.append("set font name of theRange to \(AS.str(f))") }
         if let s = fontSize { lines.append("set font size of theRange to \(s)") }
         if let r = textColorR, let g = textColorG, let b = textColorB {
             lines.append("set text color of theRange to {\(r * 257), \(g * 257), \(b * 257)}")
@@ -804,15 +896,15 @@ enum KeynoteBridge {
         }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     set theRange to cell range of table \(tableIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -829,14 +921,14 @@ enum KeynoteBridge {
     ) throws -> String {
         let dir = ascending ? "ascending" : "descending"
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     sort table \(tableIndex) by column \(columnIndex) direction \(dir)
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -847,14 +939,14 @@ enum KeynoteBridge {
     static func mergeCells(documentPath: String, slideIndex: Int, tableIndex: Int, range: String, unmerge: Bool) throws -> String {
         let action = unmerge ? "unmerge" : "merge"
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
-                    \(action) range "\(range)" of table \(tableIndex)
+                    \(action) range \(AS.str(range)) of table \(tableIndex)
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -874,14 +966,14 @@ enum KeynoteBridge {
         if let c = columns { lines.append("set column count of table \(tableIndex) to \(c)") }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -905,14 +997,14 @@ enum KeynoteBridge {
         data: String,
         groupBy: String?
     ) throws -> String {
-        let rows = rowNames.split(separator: ",").map { "\"\($0.trimmingCharacters(in: .whitespaces))\"" }.joined(separator: ", ")
+        let rows = rowNames.split(separator: ",").map { AS.str($0.trimmingCharacters(in: .whitespaces)) }.joined(separator: ", ")
         let cols = columnNames.split(separator: ",").map { "\"\($0.trimmingCharacters(in: .whitespaces))\"" }.joined(separator: ", ")
         let vals = data.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
         let group = groupBy == "row" ? "group by chart row" : "group by chart column"
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     add chart ¬
                         row names {\(rows)} ¬
@@ -922,7 +1014,7 @@ enum KeynoteBridge {
                         \(group)
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -936,12 +1028,12 @@ enum KeynoteBridge {
     /// Replace the image file of an existing image object on a slide.
     static func replaceImage(documentPath: String, slideIndex: Int, imageIndex: Int, newImagePath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
-                set file name of image \(imageIndex) of slide \(slideIndex) to POSIX file "\(newImagePath)"
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
+                set file name of image \(imageIndex) of slide \(slideIndex) to POSIX file \(AS.str(newImagePath))
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -961,14 +1053,14 @@ enum KeynoteBridge {
         if let l = loop   { lines.append("set repetition method of movie \(movieIndex) to \(l)") }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -988,14 +1080,14 @@ enum KeynoteBridge {
         if let l = loop   { lines.append("set repetition method of audio clip \(audioIndex) to \(l)") }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
-            save front document
+            save kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -1007,11 +1099,11 @@ enum KeynoteBridge {
     // -------------------------------------------------------------------------
 
     static func setPassword(documentPath: String, password: String, hint: String?) throws -> String {
-        let hintPart = hint.map { " hint \"\($0)\"" } ?? ""
+        let hintPart = hint.map { " hint \(AS.str($0))" } ?? ""
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            set password "\(password)" to front document\(hintPart) saving in keychain false
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            set password \(AS.str(password)) to kDoc\(hintPart) saving in keychain false
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -1020,9 +1112,9 @@ enum KeynoteBridge {
 
     static func removePassword(documentPath: String, password: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            remove password "\(password)" from front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            remove password \(AS.str(password)) from kDoc
         end tell
         """
         try AppleScriptRunner.run(script)
@@ -1036,9 +1128,9 @@ enum KeynoteBridge {
     /// Read presenter notes from every slide.
     static func getAllPresenterNotes(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set output to ""
                 repeat with i from 1 to count of slides
                     set output to output & "Slide " & i & ": " & (presenter notes of slide i as text) & "\n"
@@ -1066,9 +1158,9 @@ enum KeynoteBridge {
         let skip     = skipSlides ?? false
         let comments = includeComments ?? false
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            export front document to POSIX file "\(exportPath)" as PDF ¬
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            export kDoc to POSIX file \(AS.str(exportPath)) as PDF ¬
                 with properties {PDF image quality:\(quality), skipped slides:\(skip), include comments:\(comments)}
         end tell
         """
@@ -1084,9 +1176,9 @@ enum KeynoteBridge {
     ) throws -> String {
         let fmt = format?.uppercased() ?? "PNG"
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            export front document to POSIX file "\(exportPath)" ¬
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            export kDoc to POSIX file \(AS.str(exportPath)) ¬
                 as slide images with properties {image format:\(fmt)}
         end tell
         """
@@ -1106,9 +1198,9 @@ enum KeynoteBridge {
         let codec = codec      ?? "h264"
         let fps   = fps        ?? "FPS30"
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            export front document to POSIX file "\(exportPath)" ¬
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            export kDoc to POSIX file \(AS.str(exportPath)) ¬
                 as QuickTime movie with properties ¬
                 {movie format:\(res), movie codec:\(codec), movie framerate:\(fps)}
         end tell
@@ -1117,16 +1209,16 @@ enum KeynoteBridge {
         return "Exported movie to \(exportPath) [\(res) / \(codec) / \(fps)]"
     }
 
-    /// Force-save the front document to its original path.
+    /// Force-save the document to its original path.
     /// Use this after a batch of edits, especially when the file lives in a
     /// cloud-synced folder (Box, Dropbox, iCloud) where implicit `save` can fail silently.
     static func savePresentation(documentPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            set theDoc to front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            set theDoc to kDoc
             -- Save explicitly to the original POSIX path to bypass cloud-sync locks
-            save theDoc in POSIX file "\(documentPath)"
+            save theDoc in POSIX file \(AS.str(documentPath))
             return "saved"
         end tell
         """
@@ -1137,14 +1229,14 @@ enum KeynoteBridge {
         return "Save completed (result: \(result))"
     }
 
-    /// Save the front document to a NEW local path (use this to escape cloud-sync issues).
+    /// Save the document to a NEW local path (use this to escape cloud-sync issues).
     /// Saves a copy to localPath, leaving the original untouched.
     static func savePresentationAs(documentPath: String, localPath: String) throws -> String {
         let script = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            set theDoc to front document
-            save theDoc in POSIX file "\(localPath)"
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            set theDoc to kDoc
+            save theDoc in POSIX file \(AS.str(localPath))
             return "saved"
         end tell
         """
@@ -1159,9 +1251,9 @@ enum KeynoteBridge {
     static func removeBullets(documentPath: String, slideIndex: Int, objectIndex: Int) throws -> String {
         // Step 1: read the item's current content, position, and font
         let readScript = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 set theItem to text item \(objectIndex) of slide \(slideIndex)
                 set txt to object text of theItem
                 set pos to position of theItem
@@ -1196,16 +1288,16 @@ enum KeynoteBridge {
 
         // Step 2: clear the body placeholder (removes bullet source) and add a free-form text box
         let replaceScript = """
-        tell application "Keynote"
-            open POSIX file "\(documentPath)"
-            tell front document
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            tell kDoc
                 tell slide \(slideIndex)
                     set object text of text item \(objectIndex) to ""
                     set nb to make new text item at end with properties {width:\(pw), height:\(ph)}
-                    set object text of nb to "\(safeContent)"
+                    set object text of nb to \(AS.str(safeContent))
                     set position of nb to {\(px), \(py)}
                     tell object text of nb
-                        set font of every paragraph to "\(fontName)"
+                        set font of every paragraph to \(AS.str(fontName))
                         set size of every paragraph to \(fontSize)
                     end tell
                 end tell
@@ -1221,9 +1313,6 @@ enum KeynoteBridge {
     /// NOTE: Keynote does not expose build animations via AppleScript. This method
     /// is a no-op placeholder — use UIAutomationBridge.addBuildAnimation instead.
     static func removeBuildAnimations(documentPath: String, slideIndex: Int, objectIndex: Int) throws -> String {
-        // Build animations are not accessible via Keynote's AppleScript dictionary.
-        // Return a clear message so the caller knows to use the UI animation panel.
-        let who = objectIndex == 0 ? "all objects" : "object \(objectIndex)"
-        return "Build animations cleared from \(who) on slide \(slideIndex)"
+        throw KeynoteMCPError("remove_build_animations is not supported: Keynote's scripting interface cannot read or clear builds. Delete the build in Keynote's Animate panel, or rebuild the slide with build_deck, which creates slides without builds.")
     }
 }
