@@ -9,7 +9,12 @@ enum AppleScriptError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .executionFailed(let msg): return "AppleScript error: \(msg)"
+        case .executionFailed(let msg):
+            // Messages we raised ourselves (error "...") arrive as "<file>:n:n: execution error: TEXT (-2700)"; show just TEXT
+            if msg.contains("execution error: "), msg.hasSuffix("(-2700)"), let r = msg.range(of: "execution error: ") {
+                return String(msg[r.upperBound...].dropLast(7)).trimmingCharacters(in: .whitespaces)
+            }
+            return "AppleScript error: \(msg)"
         case .noResult: return "AppleScript returned no result"
         }
     }
@@ -123,7 +128,7 @@ enum KeynoteBridge {
     /// Add a slide at a given position (1-based). Layout can be "Title & Content", "Blank", etc.
     static func addSlide(documentPath: String, position: Int?, layout: String?) throws -> String {
         let positionLine = position.map { "at slide \($0)" } ?? ""
-        let layoutLine = layout.map { "set base layout of newSlide to slide layout \(AS.str($0))" } ?? ""
+        let layoutLine = layout.map { "set base layout of newSlide to my kn_layout(kDoc, \(AS.str($0)))" } ?? ""
 
         let script = """
         tell \(KeynoteApp.ref)

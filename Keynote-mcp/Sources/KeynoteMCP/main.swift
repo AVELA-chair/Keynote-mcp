@@ -23,7 +23,7 @@ let server = Server(
 
 // Register tool list handler
 await server.withMethodHandler(ListTools.self) { _ in
-    return ListTools.Result(tools: ToolDefinitions.all + DesignTools.definitions)
+    return ListTools.Result(tools: ToolProfile.filter(ToolDefinitions.all + DesignTools.definitions))
 }
 
 // Prompts and resources: the kickstart every client and model gets

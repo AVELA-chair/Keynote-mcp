@@ -1,3 +1,4 @@
+import MCP
 import Foundation
 import AppKit
 
@@ -165,6 +166,18 @@ enum Prelude {
             error "Keynote did not open " & p & ". Is the file valid, and is Keynote free of open dialogs?"
         end kn_open
 
+        on kn_layout(d, nm)
+            tell \(KeynoteApp.ref)
+                set names to {}
+                repeat with l in slide layouts of d
+                    if (name of l) is nm then return l
+                    set end of names to (name of l)
+                end repeat
+                set AppleScript's text item delimiters to ", "
+                error "No layout named '" & nm & "'. Available: " & (names as text)
+            end tell
+        end kn_layout
+
         on kn_front()
             tell \(KeynoteApp.ref)
                 if (count of documents) is 0 then error "No Keynote document is open."
@@ -172,5 +185,27 @@ enum Prelude {
             end tell
         end kn_front
         """
+    }
+}
+
+
+/// Which tools are advertised. Every advertised tool costs the agent tokens on every turn, so the default is the focused set.
+enum ToolProfile {
+    static let core: Set<String> = [
+        "build_deck", "lint_deck", "convert_to_keynote", "doctor",
+        "list_presentations", "open_presentation", "create_presentation", "close_presentation", "save_presentation",
+        "get_presentation_info", "get_all_slides", "get_slide_content", "get_all_presenter_notes",
+        "add_slide", "delete_slide", "duplicate_slide", "list_layouts", "set_slide_layout",
+        "set_slide_content", "set_presenter_notes", "add_text_box", "add_image", "replace_image",
+        "set_object_position", "set_theme", "list_themes", "set_slide_transition",
+        "export_pdf", "export_images", "start_slideshow", "stop_slideshow"
+    ]
+    /// KEYNOTE_MCP_TOOLS: "core" (default), "full", or "core,add_video,set_table_cell" to add named tools to core.
+    static func filter(_ all: [Tool]) -> [Tool] {
+        let mode = (ProcessInfo.processInfo.environment["KEYNOTE_MCP_TOOLS"] ?? "core").trimmingCharacters(in: .whitespaces)
+        if mode.lowercased() == "full" { return all }
+        var allowed = core
+        for extra in mode.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where extra.lowercased() != "core" && !extra.isEmpty { allowed.insert(extra) }
+        return all.filter { allowed.contains($0.name) }
     }
 }
