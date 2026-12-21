@@ -62,7 +62,8 @@ enum ToolDispatcher {
             let height = optionalDouble(args, key: "height")
             return try KeynoteBridge.addImage(
                 documentPath: docPath, slideIndex: slideIndex, imagePath: imagePath,
-                x: x, y: y, width: width, height: height
+                x: x, y: y, width: width, height: height,
+                radius: optionalDouble(args, key: "radius"), fit: optionalString(args, key: "fit")
             )
 
         case ToolName.addVideo:
@@ -578,6 +579,7 @@ enum ToolDispatcher {
             return try KeynoteBridge.savePresentationAs(documentPath: docPath, localPath: localPath)
 
         default:
+            if DesignTools.names.contains(name) { return try DesignTools.handle(name, args) }
             throw DispatchError.unknownTool(name)
         }
     }

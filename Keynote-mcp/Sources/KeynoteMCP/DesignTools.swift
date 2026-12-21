@@ -1,0 +1,201 @@
+import MCP
+import Foundation
+import ApplicationServices
+import AppKit
+
+/// Design-and-hygiene tools: build whole styled decks in one call, lint them, manage open documents, diagnose setup.
+enum DesignTools {
+    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "doctor"]
+
+    private static func prop(_ type: String, _ d: String) -> Value { .object(["type": .string(type), "description": .string(d)]) }
+    private static func schema(_ p: [String: Value], required: [String] = []) -> Value {
+        var o: [String: Value] = ["type": .string("object"), "properties": .object(p)]
+        if !required.isEmpty { o["required"] = .array(required.map { .string($0) }) }
+        return .object(o)
+    }
+
+    static let specHelp = """
+    Deck spec (JSON). Units are points on the canvas (default 1920x1080). Colours: "#RRGGBB", "#RRGGBBAA", "clear" or "$token".
+    {
+     "title": "Deck", "output_path": "/path/Deck.key",
+     "canvas": "16:9" | "4:3" | "16:10" | "9:16" | "1:1" | "4:5" | {"width":1920,"height":1080},
+     "theme": {"preset":"midnight|paper|ink|daylight", "colors":{"bg":"#..","text":"#..","accent":"#.."}, "fonts":{"heading":"Helvetica Neue","body":"Helvetica Neue"}},
+     "slides": [{
+       "background": "$bg" | {"from":"#..","to":"#..","angle":90},
+       "notes": "speaker notes",
+       "layout": {"dir":"v|h","gap":24,"padding":96,"align":"start|center|end|stretch","justify":"start|center|end|between"},   // optional: auto-layout the elements
+       "elements": [ ...nodes... ] }]
+    }
+    Nodes (type is inferred): 
+     text   {"text":"Hello" | ["para 1","para 2"] | [[{"text":"a","color":"$accent","bold":true},{"text":" b"}]], "size":"title|heading|subtitle|body|label|caption|micro"|number, "weight":"bold","color":"$text","align":"left|center|right","valign":"top|middle|bottom","font":"heading|body|Name","lineHeight":1.1,"tracking":2,"upper":true,"autofit":true,"maxLines":2}
+     shape  {"shape":"rect|roundRect|ellipse|pill|circle","fill":"$surface"|{gradient},"stroke":"$line","strokeWidth":1,"radius":24|"md","opacity":1,"shadow":true, "text":"label"}
+     image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}
+     stack  {"dir":"v|h","gap":16,"padding":[24,32],"align":"stretch","justify":"between","children":[...], plus shape styling: fill, stroke, radius, shadow}   (a card = a styled stack)
+     grid   {"cols":3 | "minCell":320,"gap":24,"rowHeight":"fill"|number,"children":[...]}
+     layer  {"children":[...]}   absolute positioning: children use x,y,w,h
+     table  {"rows":[["Space","Cost"],["Small","Free"]],"colWidths":[2,1],"rowHeight":64,"zebra":true,"colAlign":["left","right"],"emphasisColumn":1}
+     spacer {"h":24}
+    Sizing on any node: w,h as points | "50%" | "auto" | "fill"; "flex":2 shares leftover space; "aspect":1.5; "alignSelf"; "minW","minH"; absolute: x,y inside a layer.
+    """
+
+    static let definitions: [Tool] = [
+        Tool(name: "build_deck",
+             description: "Design and build a complete, styled Keynote deck in ONE call: auto-layout (stack/grid/layer), design tokens, measured and auto-fitted text, rounded/cover-cropped images, fills, gradients, strokes, shadows, tables, backgrounds and speaker notes. Layout is checked first by a design linter (overflow, overlap, contrast, tiny type, off-slide). Returns the issues found and timings. The spec is saved next to the .key as <name>.deck.json so the deck can be edited and rebuilt. Use this instead of many add_* calls. " + specHelp,
+             inputSchema: schema([
+                "spec": prop("object", "The deck spec (see description). Alternative: spec_path."),
+                "spec_path": prop("string", "Path to a deck spec .json file (alternative to spec)."),
+                "output_path": prop("string", "Where to save the .key (also accepted inside the spec)."),
+                "strict": prop("boolean", "If true, refuse to build when the linter finds errors. Default false."),
+                "keep_open": prop("boolean", "Leave the finished deck open in Keynote. Default true."),
+                "preview_dir": prop("string", "If set, export slide PNGs here so you can look at the result."),
+                "dry_run": prop("boolean", "Only lay out and lint; do not touch Keynote.")
+             ])),
+        Tool(name: "lint_deck",
+             description: "Instantly lay out a deck spec and return design problems (text overflow, overlaps, contrast, tiny type, off-slide, missing images/fonts) without touching Keynote. Use it to iterate on a design before building.",
+             inputSchema: schema(["spec": prop("object", "The deck spec."), "spec_path": prop("string", "Path to a spec .json file.")])),
+        Tool(name: "convert_to_keynote",
+             description: "Import a .pptx (or .ppt, .pdf Keynote can open) and save it as a .key file.",
+             inputSchema: schema(["input_path": prop("string", "Path of the file to import."), "output_path": prop("string", "Where to save the .key."), "keep_open": prop("boolean", "Leave it open in Keynote. Default false.")], required: ["input_path", "output_path"])),
+        Tool(name: "list_presentations",
+             description: "List the documents currently open in Keynote (name, path, slide count).",
+             inputSchema: schema([:])),
+        Tool(name: "close_presentation",
+             description: "Close an open presentation. Edits made by this server are already saved, so closing is safe.",
+             inputSchema: schema(["document_path": prop("string", "Path of the .key to close."), "save": prop("boolean", "Save before closing. Default false (the tools save after every edit).")], required: ["document_path"])),
+        Tool(name: "doctor",
+             description: "Check the setup: which Keynote is targeted, whether macOS lets this app control it, round-trip speed, and what to fix. Run this first when something fails.",
+             inputSchema: schema([:]))
+    ]
+
+    // MARK: handling
+    static func handle(_ name: String, _ args: [String: Value]) throws -> String {
+        switch name {
+        case "build_deck", "lint_deck":
+            let raw = try specObject(args)
+            var o = DeckBuilder.Options()
+            o.outputPath = str(args, "output_path")
+            o.strict = bool(args, "strict") ?? false
+            o.keepOpen = bool(args, "keep_open") ?? true
+            o.previewDir = str(args, "preview_dir")
+            o.dryRun = (name == "lint_deck") || (bool(args, "dry_run") ?? false)
+            return try DeckBuilder.build(spec: raw, options: o)
+        case "convert_to_keynote": return try convert(args)
+        case "list_presentations": return try listPresentations()
+        case "close_presentation": return try close(args)
+        case "doctor": return doctor()
+        default: throw DispatchError.unknownTool(name)
+        }
+    }
+
+    private static func str(_ a: [String: Value], _ k: String) -> String? { if case .string(let s)? = a[k] { return s }; return nil }
+    private static func bool(_ a: [String: Value], _ k: String) -> Bool? { if case .bool(let b)? = a[k] { return b }; return nil }
+
+    private static func specObject(_ args: [String: Value]) throws -> [String: Any] {
+        if let v = args["spec"] {
+            if case .string(let s) = v { return try DeckBuilder.jsonObject(from: s) }
+            let data = try JSONEncoder().encode(v)
+            return try DeckBuilder.jsonObject(from: try JSONSerialization.jsonObject(with: data))
+        }
+        if let p = str(args, "spec_path") {
+            let path = try Paths.existing(p, what: "Spec file")
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            return try DeckBuilder.jsonObject(from: try JSONSerialization.jsonObject(with: data))
+        }
+        throw DispatchError.missingArgument("spec (or spec_path)")
+    }
+
+    private static func convert(_ args: [String: Value]) throws -> String {
+        guard let inp = str(args, "input_path"), let outp = str(args, "output_path") else { throw DispatchError.missingArgument("input_path / output_path") }
+        let input = try Paths.existing(inp, what: "Input file")
+        let out = try Paths.output(outp, ext: "key")
+        let keep = bool(args, "keep_open") ?? false
+        let ext = (input as NSString).pathExtension
+        let tmpName = "kmcp-" + UUID().uuidString.prefix(8).lowercased()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(tmpName + "." + ext)
+        try FileManager.default.copyItem(atPath: input, toPath: tmp.path)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try? FileManager.default.removeItem(atPath: out)
+        let script = """
+        tell \(KeynoteApp.ref)
+            set old to my kn_find(\(AS.str(out)))
+            if old is not missing value then close old saving no
+            open (POSIX file \(AS.str(tmp.path)))
+            set d to missing value
+            repeat 200 times
+                repeat with i from 1 to (count of documents)
+                    if (name of document i) contains \(AS.str(tmpName)) then set d to document i
+                end repeat
+                if d is not missing value then exit repeat
+                delay 0.1
+            end repeat
+            if d is missing value then error "Keynote could not import this file. Open it in Keynote by hand to see what it objects to (often a dialog about fonts or unsupported content)."
+            save d in POSIX file \(AS.str(out))
+            set d to my kn_find(\(AS.str(out)))
+            if d is missing value then set d to my kn_front()
+            set n to (count of slides of d) as text
+            \(keep ? "" : "close d saving no")
+            return n
+        end tell
+        """
+        let n = try AppleScriptRunner.run(script, timeout: 120)
+        return "Converted to \(out) (\(n) slides)"
+    }
+
+    private static func listPresentations() throws -> String {
+        let script = """
+        tell \(KeynoteApp.ref)
+            set out to ""
+            repeat with i from 1 to (count of documents)
+                set d to document i
+                set p to ""
+                try
+                    set p to POSIX path of (file of d as alias)
+                end try
+                set out to out & (name of d) & "\\t" & p & "\\t" & (count of slides of d) & linefeed
+            end repeat
+            return out
+        end tell
+        """
+        let raw = try AppleScriptRunner.run(script, timeout: 15)
+        if raw.isEmpty { return "No presentations are open." }
+        return raw.split(separator: "\n").map { line -> String in
+            let p = line.components(separatedBy: "\t")
+            return "\(p[0])  |  \(p.count > 1 && !p[1].isEmpty ? p[1] : "(unsaved)")  |  \(p.count > 2 ? p[2] : "?") slides"
+        }.joined(separator: "\n")
+    }
+
+    private static func close(_ args: [String: Value]) throws -> String {
+        guard let p = str(args, "document_path") else { throw DispatchError.missingArgument("document_path") }
+        let path = Paths.normalize(p)
+        let save = bool(args, "save") ?? false
+        let script = """
+        tell \(KeynoteApp.ref)
+            set d to my kn_find(\(AS.str(path)))
+            if d is missing value then return "not open"
+            close d saving \(save ? "yes" : "no")
+            return "closed"
+        end tell
+        """
+        let r = try AppleScriptRunner.run(script, timeout: 20)
+        return r == "closed" ? "Closed \(path)" : "\(path) was not open"
+    }
+
+    static func doctor() -> String {
+        var lines: [String] = []
+        lines.append("Target app: \(KeynoteApp.bundleID) (version \(KeynoteApp.versionString))")
+        lines.append("Installed: \(KeynoteApp.installed ? "yes" : "NO. Install Keynote, or set KEYNOTE_MCP_APP=free|creator|<bundle id>")")
+        let other = KeynoteApp.bundleID == KeynoteApp.freeID ? KeynoteApp.creatorID : KeynoteApp.freeID
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: other) != nil { lines.append("Also installed: \(other). Set KEYNOTE_MCP_APP to switch.") }
+        let t = Date()
+        do {
+            let r = try AppleScriptRunner.run("tell \(KeynoteApp.ref) to return (count of documents) as text", timeout: 20)
+            lines.append("Automation permission: OK (\(r) document(s) open, round trip \(Int(Date().timeIntervalSince(t) * 1000)) ms)")
+        } catch {
+            lines.append("Automation permission: FAILED. \(error.localizedDescription)")
+        }
+        lines.append("Accessibility (needed only by menu-driven tools: insert_shape, add_3d_object, build animations): \(AXIsProcessTrusted() ? "granted" : "not granted to this process. Enable your terminal/Claude app under Privacy & Security > Accessibility")")
+        lines.append("Default font '\(Theme.defaults.bodyFont)': \(TextMetrics.fontInstalled(Theme.defaults.bodyFont) ? "installed" : "missing")")
+        lines.append("Design engine: build_deck (native layout, no Keynote needed for lint_deck)")
+        return lines.joined(separator: "\n")
+    }
+}

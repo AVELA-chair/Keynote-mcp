@@ -189,7 +189,9 @@ enum ToolDefinitions {
                     "x": numberProp("X position in points from the left edge"),
                     "y": numberProp("Y position in points from the top edge"),
                     "width": numberProp("Width in points"),
-                    "height": numberProp("Height in points")
+                    "height": numberProp("Height in points"),
+                    "radius": numberProp("Corner radius in points (needs width and height)"),
+                    "fit": stringProp("cover (crop to fill, default) or contain; used with width and height")
                 ],
                 required: ["document_path", "slide_index", "image_path"]
             )
