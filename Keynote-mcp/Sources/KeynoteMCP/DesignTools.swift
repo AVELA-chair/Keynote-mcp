@@ -259,6 +259,10 @@ enum DesignTools {
         } catch {
             lines.append("Automation permission: FAILED. \(error.localizedDescription)")
         }
+        if let names = try? AppleScriptRunner.run("tell \(KeynoteApp.ref) to return (name of every document) as text", timeout: 20), !names.isEmpty {
+            let stray = names.components(separatedBy: ", ").filter { $0.hasPrefix("kmcp-") }
+            if !stray.isEmpty { lines.append("Stray temporary documents open: \(stray.joined(separator: ", ")). Close them with close_presentation (name), or run any build_deck/convert_to_keynote call, which sweeps them.") }
+        }
         lines.append("Accessibility (needed only by menu-driven tools: insert_shape, add_3d_object, build animations): \(AXIsProcessTrusted() ? "granted" : "not granted to this process. Enable your terminal/Claude app under Privacy & Security > Accessibility")")
         lines.append("Default font '\(Theme.defaults.bodyFont)': \(TextMetrics.fontInstalled(Theme.defaults.bodyFont) ? "installed" : "missing")")
         lines.append("Design engine: build_deck (native layout, no Keynote needed for lint_deck)")

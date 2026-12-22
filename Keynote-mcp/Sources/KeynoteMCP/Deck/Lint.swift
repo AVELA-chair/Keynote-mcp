@@ -56,7 +56,7 @@ struct DeckLinter {
                     if cr < need { add(cr < 2.2 ? "error" : "warn", n, String(format: "contrast %.1f:1 against its background (needs %.1f:1)", cr, need)) }
                     }
                     let edge = 0.025 * min(canvas.w, canvas.h)
-                    if n.frame.x < edge || n.frame.y < edge || n.frame.maxX > canvas.w - edge || n.frame.maxY > canvas.h - edge {
+                    if !n.bleed, n.frame.x < edge || n.frame.y < edge || n.frame.maxX > canvas.w - edge || n.frame.maxY > canvas.h - edge {
                         if n.frame.x >= -1 && n.frame.maxX <= canvas.w + 1 { add("warn", n, "text sits within \(Int(edge))pt of the slide edge; leave a safe margin") }
                     }
                 }

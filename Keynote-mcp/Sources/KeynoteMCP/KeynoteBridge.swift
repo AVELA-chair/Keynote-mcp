@@ -324,13 +324,28 @@ enum KeynoteBridge {
         if let width { geom.append("set width of itm to \(AS.num(width))") }
         if let height { geom.append("set height of itm to \(AS.num(height))") }
         geom.append("set mv to movie (count of movies of slide \(slide) of kDoc) of slide \(slide) of kDoc")
-        geom.append("set repetition method of mv to \(loop ? "loop" : "none")")
-        if let volume { geom.append("set movie volume of mv to \(max(0, min(100, volume)))") }
+        geom.append("try\n set repetition method of mv to \(loop ? "loop" : "none")\n end try")
+        if let volume { geom.append("try\n set movie volume of mv to \(max(0, min(100, volume)))\n end try") }
         let url = URL(fileURLWithPath: video)
         try pasteMedia(doc: doc, slideIndex: slide, what: "video", tries: 120, put: { $0.writeObjects([url as NSURL]) }, afterPaste: geom.joined(separator: "\n"))
+        try verifyMovieSaved(doc: doc, ext: ext)
         var msg = "Video added to slide \(slide) (loop: \(loop)\(volume.map { ", volume: \($0)" } ?? ""))."
         if autoplay { msg += " Keynote's scripting has no autoplay setting, so it starts on click; set Start Movie > Automatically in Keynote's Movie inspector if you need that." }
         return msg
+    }
+
+    /// Fail loudly unless the saved .key really contains a movie file under Data/.
+    static func verifyMovieSaved(doc: String, ext: String) throws {
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: doc, isDirectory: &isDir)
+        let p = Process(); let pipe = Pipe()
+        if isDir.boolValue { p.executableURL = URL(fileURLWithPath: "/usr/bin/find"); p.arguments = [doc + "/Data", "-iname", "*.mp4", "-o", "-iname", "*.mov", "-o", "-iname", "*.m4v"] }
+        else { p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip"); p.arguments = ["-Z1", doc] }
+        p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        try p.run(); p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.lowercased() ?? ""
+        let found = out.split(separator: "\n").contains { l in l.contains("data/") && [".mp4", ".mov", ".m4v"].contains(where: l.hasSuffix) } || (isDir.boolValue && !out.isEmpty)
+        if !found { throw KeynoteMCPError("The video was pasted but the saved file has no movie under Data/, so it would be lost. Try again with Keynote in front.") }
     }
 
     /// Set the theme of an existing presentation.
@@ -1058,22 +1073,24 @@ enum KeynoteBridge {
         loop: String?
     ) throws -> String {
         var lines: [String] = []
-        if let v = volume { lines.append("set movie volume of movie \(movieIndex) to \(v)") }
-        if let l = loop   { lines.append("set repetition method of movie \(movieIndex) to \(l)") }
+        if let v = volume { lines.append("try\n set movie volume of movie \(movieIndex) to \(v)\n set res to res & \"volume=ok \"\n on error e\n set res to res & \"volume=refused \"\n end try") }
+        if let l = loop   { lines.append("try\n set repetition method of movie \(movieIndex) to \(l)\n set res to res & \"loop=ok \"\n on error e\n set res to res & \"loop=refused \"\n end try") }
         guard !lines.isEmpty else { return "Nothing to set" }
         let script = """
         tell \(KeynoteApp.ref)
             set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
+            set res to ""
             tell kDoc
                 tell slide \(slideIndex)
                     \(lines.joined(separator: "\n                    "))
                 end tell
             end tell
             save kDoc
+            return res
         end tell
         """
-        try AppleScriptRunner.run(script)
-        return "Movie \(movieIndex) properties updated"
+        let r = try AppleScriptRunner.run(script).trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Movie \(movieIndex): \(r)" + (r.contains("refused") ? " (Keynote refused a property; nothing else was affected)" : "")
     }
 
     /// Set volume (0–100) and/or repetition on an audio clip.

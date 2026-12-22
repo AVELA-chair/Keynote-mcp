@@ -184,6 +184,7 @@ struct DeckParser {
         }
         let n = Node(type: type, path: path)
         n.id = d["id"] as? String
+        n.bleed = (d["bleed"] as? Bool) ?? false
         n.x = try dim(d["x"], path: path + ".x"); n.y = try dim(d["y"], path: path + ".y")
         n.w = try dim(d["w"] ?? d["width"], path: path + ".w"); n.h = try dim(d["h"] ?? d["height"], path: path + ".h")
         n.flex = num(d["flex"])
