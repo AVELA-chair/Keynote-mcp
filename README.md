@@ -84,6 +84,20 @@ Canvas presets: `16:9`, `4:3`, `16:10`, `9:16`, `1:1`, `4:5` or custom. Theme pr
 
 Recommended loop for a model: **write spec, `lint_deck`, fix, `build_deck` with `preview_dir`, look at the PNGs, adjust, rebuild.**
 
+## Animations
+
+Put `"anim"` on any element in a `build_deck` spec. It is written into the slide as PowerPoint timing, and Keynote imports it as real builds (effect, order, trigger, duration and delay were checked in the saved file).
+
+```json
+{"type":"stack","fill":"#EEF3FF","anim":{"effect":"fade","on":"click","duration":0.6},"children":[...]}
+```
+
+- Effects: `appear`, `fade`, `wipe`, `fly`, `zoom`, `blinds`, `iris`, `pivot`, `flip`, `drop`, `spin`, `pop`, `expand`. Triggers: `click`, `with` (together with the previous), `after` (when the previous finishes), plus `delay` and `duration` in seconds, and `from` for `wipe`/`fly`.
+- A card (stack, grid or layer) with `anim` appears as one group on one click.
+- Text with several paragraphs (`"One\nTwo\nThree"`) can reveal one paragraph per step with `"by":"paragraph"`; `"each":"click|with|after"` sets how paragraphs after the first start.
+- `list_animations` shows what a saved `.key` contains, per slide in play order.
+- `add_build_animation` (one effect on an existing object) drives Keynote's Animate panel, so it needs Accessibility permission and fails with a clear error if the panel isn't found or Keynote and Keynote Creator Studio are both running.
+
 ## Layouts (masters) and importing
 
 - `list_layouts` shows every layout in a deck's theme and which layout each slide uses. `set_slide_layout` and `add_slide` take those names; a wrong name returns the valid ones.

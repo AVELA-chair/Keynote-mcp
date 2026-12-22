@@ -337,6 +337,9 @@ enum UIAutomationBridge {
         effect: String,
         buildBy: String?
     ) throws -> String {
+        let doc = try Paths.existing(documentPath, what: "Presentation")
+        // count the builds already saved, so we can prove one was added
+        let before = (try? BuildReader.read(path: doc))?.count
         // Map effect to the Keynote UI menu name
         let effectName: String
         switch effect.lowercased() {
@@ -349,13 +352,17 @@ enum UIAutomationBridge {
         default:        effectName = "Appear"
         }
 
+        // free Keynote and Keynote Creator Studio are both called "Keynote" to System Events, so it can click in the wrong one
+        let both = [KeynoteApp.freeID, KeynoteApp.creatorID].filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        if both.count > 1 { throw KeynoteMCPError("Both Keynote and Keynote Creator Studio are running, and macOS cannot tell them apart for UI scripting, so this tool could click in the wrong app. Quit the one you are not using, or use the \"anim\" field in build_deck, which needs no clicking.") }
+        let docWindow = (doc as NSString).lastPathComponent
         let script = """
         -- 1. Activate Keynote, navigate to slide, select the item
-        tell application "Keynote"
+        tell \(KeynoteApp.ref)
             activate
-            open POSIX file "\(documentPath)"
+            set kDoc to my kn_open(\(AS.str(doc)))
             delay 0.5
-            tell front document
+            tell kDoc
                 set current slide to slide \(slideIndex)
                 delay 0.3
                 set selection to {iWork item \(objectIndex) of slide \(slideIndex)}
@@ -367,8 +374,13 @@ enum UIAutomationBridge {
         tell application "System Events"
             tell process "Keynote"
                 set w to window 1
-                set rg to radio group 1 of w
-                click radio button 2 of rg
+                if (name of w) is not \(AS.str(docWindow)) then error "Keynote's front window is '" & (name of w) & "', not '" & \(AS.str(docWindow)) & "'. Nothing was clicked."
+                try
+                    set rg to radio group 1 of w
+                    click radio button 2 of rg
+                on error
+                    return "FAIL: Keynote's inspector does not look the way this tool expects (no Animate tab control found in the window). Use the \\"anim\\" field in build_deck to create animations without clicking, or add the effect in Keynote's Animate panel."
+                end try
                 delay 0.8
             end tell
         end tell
@@ -376,7 +388,12 @@ enum UIAutomationBridge {
         -- 3. Find "Add an Effect" button — check direct window children first, then groups
         tell application "System Events"
             tell process "Keynote"
-                set w to window 1
+                set w to missing value
+                repeat with cand in windows of kp
+                    if (name of cand) is \(AS.str(docWindow)) then set w to cand
+                end repeat
+                if w is missing value then error "Keynote has no window for '" & \(AS.str(docWindow)) & "'. Open the document in Keynote and try again."
+                perform action "AXRaise" of w
                 set addBtn to missing value
 
                 -- Primary: direct window buttons (confirmed location in Keynote 14+)
@@ -432,7 +449,7 @@ enum UIAutomationBridge {
                 end if
 
                 if addBtn is missing value then
-                    return "Add an Effect button not found — ensure an object is selected and the Animate tab is visible in the inspector."
+                    return "FAIL: the Add an Effect button was not found. Select the object and show the Animate tab in the inspector, and make sure your terminal has Accessibility permission."
                 end if
 
                 -- 4. Click "Add an Effect" — opens effects chooser panel
@@ -458,7 +475,7 @@ enum UIAutomationBridge {
                     try
                         set tbl to table 1 of sa
                         repeat with r in every row of tbl
-                            repeat with c in every cell of r
+                            repeat with c in every UI element of r
                                 try
                                     if value of static text 1 of c contains "\(effectName)" then
                                         click c
@@ -489,14 +506,21 @@ enum UIAutomationBridge {
                 delay 0.5
 
                 if effectFound then
-                    return "Build animation '\(effectName)' added to iWork item \(objectIndex) on slide \(slideIndex)"
+                    return "FOUND"
                 else
-                    return "Clicked Add an Effect but could not find '\(effectName)' in the chooser. Animation panel is open in Keynote — select the effect manually."
+                    return "FAIL: clicked Add an Effect but could not find '\(effectName)' in the chooser"
                 end if
             end tell
         end tell
         """
-        return try AppleScriptRunner.run(script, timeout: 30)
+        let r = try AppleScriptRunner.run(script, timeout: 30)
+        if r.hasPrefix("FAIL") { throw KeynoteMCPError(String(r.dropFirst(6))) }
+        _ = try? AppleScriptRunner.run("tell \(KeynoteApp.ref)\nset kDoc to my kn_open(\(AS.str(doc)))\nsave kDoc\nend tell", timeout: 20)
+        if let before, let after = (try? BuildReader.read(path: doc))?.count {
+            guard after > before else { throw KeynoteMCPError("The click went through but no new build was saved (still \(after)). Keynote's panel layout may have changed; check the Animate tab, or use the \"anim\" field in build_deck instead.") }
+            return "Build animation '\(effectName)' added to iWork item \(objectIndex) on slide \(slideIndex) (builds in file: \(before) -> \(after)). On click, 0.5s defaults; for timing, order and grouping use the \"anim\" field in build_deck."
+        }
+        return "Build animation '\(effectName)' added to iWork item \(objectIndex) on slide \(slideIndex) (could not verify by reading the saved file)."
     }
 
     // MARK: - Discovery Tool

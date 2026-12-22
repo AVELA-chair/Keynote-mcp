@@ -21,6 +21,7 @@ struct DeckLinter {
             func add(_ level: String, _ n: Node, _ msg: String) { issues.append(Issue(level: level, slide: slide.index, element: n.id ?? n.path, message: msg)) }
             var leaves: [Node] = []
             var words = 0
+            var animGrouped = false
             func walk(_ n: Node) {
                 if n.type == "text" || n.type == "image" || (n.type == "shape" && n.text != nil) { leaves.append(n) }
                 if n.frame.x < -1 || n.frame.y < -1 || n.frame.maxX > canvas.w + 1 || n.frame.maxY > canvas.h + 1 {
@@ -60,7 +61,17 @@ struct DeckLinter {
                         if n.frame.x >= -1 && n.frame.maxX <= canvas.w + 1 { add("warn", n, "text sits within \(Int(edge))pt of the slide edge; leave a safe margin") }
                     }
                 }
+                let wasGrouped = animGrouped
+                if n.anim != nil && animGrouped { add("warn", n, "anim is ignored here: an animated parent is grouped, so its children appear with it. Set \"group\": false on the parent to animate children one by one") }
+                if let an = n.anim, !animGrouped {
+                    let draws = n.text != nil || n.fill != nil || n.stroke != nil || n.shadow || n.type == "image"
+                    if n.videoPath != nil { add("warn", n, "videos can't be animated here; the movie is added after import") }
+                    else if n.children.isEmpty && !draws { add("warn", n, "anim has nothing to animate: this element draws nothing (give it a fill, text or an image)") }
+                    if an.by == "paragraph" && (n.text?.paragraphs.count ?? 0) < 2 { add("warn", n, "by: paragraph needs text with two or more paragraphs (separate them with \\n); it will appear as one object") }
+                    if an.group && !n.children.isEmpty { animGrouped = true }
+                }
                 n.children.forEach(walk)
+                animGrouped = wasGrouped
             }
             walk(slide.root)
             for i in 0..<leaves.count {

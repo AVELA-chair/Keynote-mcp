@@ -47,6 +47,26 @@ f[0].save('$T/a.gif',save_all=True,append_images=f[1:],duration=200,loop=0)"
   if [ -n "$(ls "$T"/gx/Data/*.gif 2>/dev/null)" ]; then echo "ok   animated gif kept in deck"; else echo "FAIL: gif was flattened"; fail=1; fi
 else echo "skip gif check (needs Pillow: pip install pillow)"; fi
 # failures leave nothing open
+# animations written by build_deck must survive the Keynote import, with order, timing and grouping
+cat > "$T/anim.json" <<JSON
+{"output_path":"$T/anim.key","keep_open":false,"spec":{"slides":[{"children":[
+ {"type":"text","text":"Title","x":100,"y":60,"w":900,"h":100,"anim":"appear"},
+ {"type":"stack","fill":"#EEF3FF","padding":24,"x":100,"y":200,"w":500,"h":200,"anim":{"effect":"fade","duration":1},"children":[{"type":"text","text":"Card"},{"type":"text","text":"Body"}]},
+ {"type":"shape","shape":"circle","fill":"#FF3B30","x":700,"y":200,"w":150,"h":150,"anim":{"effect":"wipe","on":"with"}},
+ {"type":"text","text":"Late","x":100,"y":500,"w":600,"h":80,"anim":{"effect":"zoom","on":"after","delay":0.5}}]}]}}
+JSON
+out=$(python3 scripts/mcp_client.py call build_deck "$(cat "$T/anim.json")" 2>&1)
+echo "$out" | grep -q "^FAIL" && { echo "$out" | head -2 | cut -c1-200; fail=1; }
+out=$(python3 scripts/mcp_client.py call list_animations "{\"document_path\":\"$T/anim.key\"}" 2>&1)
+if echo "$out" | grep -q "4 build animation" && echo "$out" | grep -q "with previous" && echo "$out" | grep -q "after previous, 0.5s, delay 0.5s"; then echo "ok   build_deck animations kept (4 builds, with/after/delay)"; else echo "FAIL animations: $out" | head -6; fail=1; fi
+# paragraph-by-paragraph text build: one step per paragraph, later ones automatic
+cat > "$T/para.json" <<JSON
+{"output_path":"$T/para.key","keep_open":false,"spec":{"slides":[{"children":[
+ {"type":"text","text":"One\nTwo\nThree","x":100,"y":100,"w":800,"h":240,"anim":{"effect":"fly","by":"paragraph","each":"after"}}]}]}}
+JSON
+python3 scripts/mcp_client.py call build_deck "$(cat "$T/para.json")" >/dev/null 2>&1
+out=$(python3 scripts/mcp_client.py call list_animations "{\"document_path\":\"$T/para.key\"}" 2>&1)
+if echo "$out" | grep -q "3 build animation" && [ "$(echo "$out" | grep -c 'by paragraph')" = 3 ] && [ "$(echo "$out" | grep -c 'after previous')" = 2 ]; then echo "ok   paragraph builds kept (3 steps, 2 automatic)"; else echo "FAIL paragraph builds: $out" | head -6; fail=1; fi
 mkdir -p "$T/ro" && chmod 555 "$T/ro"
 out=$(python3 scripts/mcp_client.py call build_deck "{\"spec\":{\"slides\":[{\"elements\":[{\"text\":\"x\"}]}]},\"output_path\":\"$T/ro/x.key\"}" 2>&1)
 chmod 755 "$T/ro"

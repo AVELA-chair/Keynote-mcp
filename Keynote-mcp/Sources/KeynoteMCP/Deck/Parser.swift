@@ -178,13 +178,14 @@ struct DeckParser {
             if n.aspect == nil { n.aspect = VideoInfo.aspect(Paths.normalize(vp)) }
             return n
         }
-        if type == "table" { return try tableNode(d, path: path) }
+        if type == "table" { let t = try tableNode(d, path: path); t.anim = try AnimParser.parse(d["anim"] ?? d["animate"], path: path + ".anim"); return t }
         guard ["text", "shape", "image", "stack", "grid", "layer", "spacer"].contains(type) else {
             throw SpecError(path: path, message: "unknown type '\(type)'")
         }
         let n = Node(type: type, path: path)
         n.id = d["id"] as? String
         n.bleed = (d["bleed"] as? Bool) ?? false
+        n.anim = try AnimParser.parse(d["anim"] ?? d["animate"], path: path + ".anim")
         n.x = try dim(d["x"], path: path + ".x"); n.y = try dim(d["y"], path: path + ".y")
         n.w = try dim(d["w"] ?? d["width"], path: path + ".w"); n.h = try dim(d["h"] ?? d["height"], path: path + ".h")
         n.flex = num(d["flex"])

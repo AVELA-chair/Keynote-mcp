@@ -150,6 +150,7 @@ final class Node {
     var videoPath: String?              // a "video" node: a placeholder frame, filled with a real movie after import
     var loop = true
     var volume = 0
+    var anim: AnimSpec?                 // entrance animation (written as PowerPoint timing; Keynote imports it)
     var bleed = false                   // true: full-bleed or edge text on purpose, skip the safe-margin warning
     var bgUnknown = false               // true when a picture sits behind this text, so contrast can't be judged
     var fit = "cover"                   // cover | contain

@@ -5,7 +5,7 @@ import AppKit
 
 /// Design-and-hygiene tools: build whole styled decks in one call, lint them, manage open documents, diagnose setup.
 enum DesignTools {
-    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "doctor", "list_layouts", "set_slide_layout"]
+    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "list_animations", "doctor", "list_layouts", "set_slide_layout"]
 
     private static func prop(_ type: String, _ d: String) -> Value { .object(["type": .string(type), "description": .string(d)]) }
     private static func schema(_ p: [String: Value], required: [String] = []) -> Value {
@@ -31,6 +31,11 @@ enum DesignTools {
      shape  {"shape":"rect|roundRect|ellipse|pill|circle","fill":"$surface"|{gradient},"stroke":"$line","strokeWidth":1,"radius":24|"md","opacity":1,"shadow":true, "text":"label"}
      image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}   (animated .gif files stay animated)
      video  {"video":"/abs/clip.mp4","w":960,"loop":true,"volume":0}   (.mov/.mp4/.m4v; sized like an image by the clip's aspect ratio; starts on click, Keynote cannot script autoplay)
+    Animations (any element): "anim":"fade"  or  "anim":{"effect":"fade|appear|wipe|fly|zoom|blinds|iris|pivot|flip|drop|spin|pop|expand","on":"click|with|after","delay":0,"duration":0.5,"from":"left|right|top|bottom"}
+      Text with several paragraphs ("line one\\nline two"): add "by":"paragraph" to reveal one paragraph per step ("each":"click|with|after" sets how the later ones start).
+      Plays in document order. on: click (default) = next click; with = together with the previous one; after = when the previous one finishes.
+      A stack/grid/layer with anim appears as ONE object (the whole card, one click). "group":false animates only its own fill; give the children their own anim.
+      Children of an animated card cannot animate separately. Inspect the result with list_animations. Videos cannot be animated.
      stack  {"dir":"v|h","gap":16,"padding":[24,32],"align":"stretch","justify":"between","children":[...], plus shape styling: fill, stroke, radius, shadow}   (a card = a styled stack)
      grid   {"cols":3 | "minCell":320,"gap":24,"rowHeight":"fill"|number,"children":[...]}
      layer  {"children":[...]}   absolute positioning: children use x,y,w,h
@@ -69,6 +74,9 @@ enum DesignTools {
         Tool(name: "set_slide_layout",
              description: "Change the layout (master) of an existing slide, e.g. 'Title & Photo', 'Section', 'Blank'. Unknown names return the list of valid ones. Existing text is kept where the new layout has a matching placeholder.",
              inputSchema: schema(["document_path": prop("string", "Path of the .key."), "slide_index": prop("integer", "1-based slide number."), "layout": prop("string", "Layout name, from list_layouts.")], required: ["document_path", "slide_index", "layout"])),
+        Tool(name: "list_animations",
+             description: "List the build animations in a saved .key: per slide, in play order, with effect, trigger (on click / with previous / after previous), duration and delay. Reads the saved file, so it shows what was saved. Animations are created with the \"anim\" field in build_deck specs.",
+             inputSchema: schema(["document_path": prop("string", "Path of the .key.")], required: ["document_path"])),
         Tool(name: "doctor",
              description: "Check the setup: which Keynote is targeted, whether macOS lets this app control it, round-trip speed, and what to fix. Run this first when something fails.",
              inputSchema: schema([:]))
@@ -84,6 +92,7 @@ enum DesignTools {
             o.strict = bool(args, "strict") ?? false
             o.keepOpen = bool(args, "keep_open") ?? true
             o.previewDir = str(args, "preview_dir")
+            o.keepPPTX = bool(args, "keep_pptx") ?? false
             o.dryRun = (name == "lint_deck") || (bool(args, "dry_run") ?? false)
             return try DeckBuilder.build(spec: raw, options: o)
         case "convert_to_keynote": return try convert(args)
@@ -91,6 +100,9 @@ enum DesignTools {
         case "close_presentation": return try close(args)
         case "list_layouts": return try listLayouts(args)
         case "set_slide_layout": return try setLayout(args)
+        case "list_animations":
+            guard let p = str(args, "document_path") else { throw DispatchError.missingArgument("document_path") }
+            return try BuildReader.describe(path: try Paths.existing(p, what: "Presentation"))
         case "doctor": return doctor()
         default: throw DispatchError.unknownTool(name)
         }

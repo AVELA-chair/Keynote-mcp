@@ -530,10 +530,11 @@ enum ToolDispatcher {
             let objectIndex = try requireInt(args, key: "object_index")
             let effect = optionalString(args, key: "effect") ?? "appear"
             let buildBy = optionalString(args, key: "build_style")
-            return try UIAutomationBridge.addBuildAnimation(
+            let res = try UIAutomationBridge.addBuildAnimation(
                 documentPath: docPath, slideIndex: slideIndex, objectIndex: objectIndex,
-                effect: effect, buildBy: buildBy
+                effect: effect, buildBy: nil
             )
+            return buildBy == nil ? res : res + " (build_style is not supported and was ignored.)"
 
         case ToolName.removeBuildAnimations:
             let docPath = try requireString(args, key: "document_path")

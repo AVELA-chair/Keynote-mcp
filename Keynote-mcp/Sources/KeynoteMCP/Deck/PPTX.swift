@@ -67,16 +67,17 @@ struct PPTXWriter {
     }
 
     // MARK: slide
-    struct SlideCtx { var imageNames: [String: String]; var meta: [String: Imaging.Output] = [:]; var nextId = 2; var rels: [(String, String)] = []; var relCount = 1
+    struct SlideCtx { var imageNames: [String: String]; var meta: [String: Imaging.Output] = [:]; var nextId = 2; var anims: [AnimTarget] = []; var inGroup = false; var rels: [(String, String)] = []; var relCount = 1
         mutating func id() -> Int { nextId += 1; return nextId }
         mutating func rel(_ target: String) -> String { relCount += 1; let r = "rId\(relCount)"; rels.append((r, target)); return r } }
 
     func slideXML(_ s: SlideSpec, _ ctx: inout SlideCtx) -> String {
         var shapes = ""
         emit(s.root, &shapes, &ctx, slide: s)
+        let timing = AnimTiming.xml(ctx.anims)
         return """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr>\(fillXML(s.background, opacity: 1))<a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>\(shapes)</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>
+        <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr>\(fillXML(s.background, opacity: 1))<a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>\(shapes)</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>\(timing)</p:sld>
         """
     }
 
@@ -110,12 +111,29 @@ struct PPTXWriter {
     private func hasVisual(_ n: Node) -> Bool { n.fill != nil || n.stroke != nil || n.shadow }
 
     private func emit(_ n: Node, _ out: inout String, _ ctx: inout SlideCtx, slide: SlideSpec) {
+        // an animated container becomes one group, so the whole card appears together
+        if let a = n.anim, !ctx.inGroup, a.group, !n.children.isEmpty {
+            let gid = ctx.id()
+            ctx.anims.append(AnimTarget(spid: gid, spec: a, kind: "grp"))
+            ctx.inGroup = true
+            var inner = ""
+            emitBody(n, &inner, &ctx, slide: slide)
+            ctx.inGroup = false
+            let f = n.frame, x = "<a:off x=\"\(e(f.x))\" y=\"\(e(f.y))\"/><a:ext cx=\"\(max(1, e(f.w)))\" cy=\"\(max(1, e(f.h)))\"/>"
+            out += "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"\(gid)\" name=\"\(esc(n.id ?? "group \(n.path)"))\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm>\(x)<a:chOff x=\"\(e(f.x))\" y=\"\(e(f.y))\"/><a:chExt cx=\"\(max(1, e(f.w)))\" cy=\"\(max(1, e(f.h)))\"/></a:xfrm></p:grpSpPr>\(inner)</p:grpSp>"
+            return
+        }
+        emitBody(n, &out, &ctx, slide: slide)
+    }
+
+    private func emitBody(_ n: Node, _ out: inout String, _ ctx: inout SlideCtx, slide: SlideSpec) {
         let name = esc(n.id ?? "\(n.type) \(n.path)")
         switch n.type {
         case "image":
             guard let file = ctx.imageNames[n.path] else { break }
             let rid = ctx.rel(file)
             let id = ctx.id()
+            if let a = n.anim, !ctx.inGroup { ctx.anims.append(AnimTarget(spid: id, spec: a, kind: "pic")) }
             let m = ctx.meta[n.path]
             var fr = n.frame
             if let m, m.animated { fr = Rect(x: n.frame.x + m.inner.x * n.frame.w, y: n.frame.y + m.inner.y * n.frame.h, w: m.inner.w * n.frame.w, h: m.inner.h * n.frame.h) }
@@ -127,6 +145,13 @@ struct PPTXWriter {
             let isTextBox = n.type == "text" && !hasVisual(n)
             if n.text != nil || hasVisual(n) {
                 let id = ctx.id()
+                if let a = n.anim, !ctx.inGroup {
+                    let count = n.text?.paragraphs.count ?? 0
+                    if a.by == "paragraph" && count > 1 {
+                        // one step per paragraph; the first uses the chosen trigger, the rest use "each"
+                        for i in 0..<count { var pa = a; if i > 0 { pa.on = a.each; pa.delay = 0 }; ctx.anims.append(AnimTarget(spid: id, spec: pa, kind: hasVisual(n) ? "sp" : "spText", para: i)) }
+                    } else { ctx.anims.append(AnimTarget(spid: id, spec: a, kind: hasVisual(n) ? "sp" : "spText")) }
+                }
                 let ln = n.stroke.map { "<a:ln w=\"\(Int(n.strokeWidth * emu))\"><a:solidFill>\(colorXML($0, opacity: n.opacity))</a:solidFill></a:ln>" } ?? "<a:ln><a:noFill/></a:ln>"
                 out += "<p:sp><p:nvSpPr><p:cNvPr id=\"\(id)\" name=\"\(name)\"/><p:cNvSpPr\(isTextBox ? " txBox=\"1\"" : "")/><p:nvPr/></p:nvSpPr><p:spPr>\(xfrm(n.frame))\(geometry(n))\(fillXML(n.fill, opacity: n.opacity))\(ln)\(n.shadow ? shadowXML() : "")</p:spPr>\(textBody(n))</p:sp>"
             }

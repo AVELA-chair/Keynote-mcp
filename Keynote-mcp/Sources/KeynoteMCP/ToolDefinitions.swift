@@ -805,14 +805,14 @@ enum ToolDefinitions {
 
         Tool(
             name: ToolName.addBuildAnimation,
-            description: "Add a build-in animation to an iWork object on a slide via UI automation (Keynote does not expose build animations in its AppleScript dictionary). Selects the item, switches to the Animate inspector tab, and clicks 'Add an Effect'. Use objectIndex as the 1-based iWork item index (not text item index).",
+            description: "Add ONE entrance effect to an existing object by driving Keynote's Animate panel (needs Accessibility permission; defaults to on click, 0.5s). It checks the saved file and fails with a clear error if no build was added. For whole decks, per-object effects, order, click/with/after timing, delay, duration and grouped cards, put an \"anim\" field in build_deck instead. Use list_animations to see what a deck has.",
             inputSchema: schema(
                 properties: [
                     "document_path": stringProp("Full POSIX path to the .key file"),
                     "slide_index": intProp("1-based slide index"),
                     "object_index": intProp("1-based iWork item index of the object to animate (use get_slide_content to find the index)"),
                     "effect": stringProp("Animation effect: appear (default), fade, move_in, wipe, shimmer, sparkle, pop"),
-                    "build_style": stringProp("How to reveal text: paragraph (default, one line at a time) or all_at_once")
+                    "build_style": stringProp("Not supported (ignored).")
                 ],
                 required: ["document_path", "slide_index", "object_index"]
             )
