@@ -24,7 +24,7 @@ enum DeckBuilder {
 
         let deck = try DeckParser.parse(raw)
         // normalise image paths once
-        func fixPaths(_ n: Node) { if let p = n.imagePath { n.imagePath = Paths.normalize(p) }; n.children.forEach(fixPaths) }
+        func fixPaths(_ n: Node) { if let p = n.imagePath { n.imagePath = Paths.normalize(p) }; if let v = n.videoPath { n.videoPath = Paths.normalize(v) }; n.children.forEach(fixPaths) }
         deck.slides.forEach { fixPaths($0.root) }
 
         let t1 = Date()
@@ -71,6 +71,11 @@ enum DeckBuilder {
         try pptx.write(to: pptxURL)
         timings["pptx"] = ms(t3)
 
+        // videos are pasted in after the import; collect them with their final frames
+        var videos: [(slide: Int, node: Node)] = []
+        func collectVideos(_ n: Node, _ slide: Int) { if n.videoPath != nil { videos.append((slide, n)) }; n.children.forEach { collectVideos($0, slide) } }
+        deck.slides.forEach { collectVideos($0.root, $0.index) }
+
         // Keynote: one script
         var previews = ""
         if let pd = options.previewDir {
@@ -83,8 +88,16 @@ enum DeckBuilder {
         let notesLines = deck.slides.compactMap { s in s.notes.map { "set presenter notes of slide \(s.index) of d to \(AS.str($0))" } }.joined(separator: "\n")
         // remove an older copy of the same deck (open or on disk) so we never leave two decks open or hit a replace prompt
         try? FileManager.default.removeItem(atPath: out)
+        let finishLines = """
+            \(previews)
+            set n to (count of slides of d) as text
+            \(options.keepOpen ? "" : "close d saving no")
+            return n
+        """
+        // Anything that goes wrong after Keynote has the import open closes that temporary document, so a failure never leaves an unsaved deck behind.
         let script = """
         tell \(KeynoteApp.ref)
+            my kn_sweep()
             set old to my kn_find(\(AS.str(out)))
             if old is not missing value then close old saving no
             open (POSIX file \(AS.str(pptxURL.path)))
@@ -97,19 +110,43 @@ enum DeckBuilder {
                 delay 0.1
             end repeat
             if d is missing value then error "Keynote did not import the generated deck. If Keynote is showing a dialog (for example about missing fonts), dismiss it and try again."
-            \(notesLines)
-            save d in POSIX file \(AS.str(out))
-            -- some Keynote versions invalidate the reference on save: look the document up again by its path
-            set d to my kn_find(\(AS.str(out)))
-            if d is missing value then set d to my kn_front()
-            \(previews)
-            set n to (count of slides of d) as text
-            \(options.keepOpen ? "" : "close d saving no")
-            return n
+            try
+                \(notesLines)
+                save d in POSIX file \(AS.str(out))
+                -- some Keynote versions invalidate the reference on save: look the document up again by its path
+                set d to my kn_find(\(AS.str(out)))
+                if d is missing value then set d to my kn_front()
+                \(videos.isEmpty ? finishLines : "return (count of slides of d) as text")
+            on error em number en
+                try
+                    close d saving no
+                end try
+                error em number en
+            end try
         end tell
         """
         let t4 = Date()
-        let slideCount = try AppleScriptRunner.run(script, timeout: 120)
+        var slideCount = ""
+        do { slideCount = try AppleScriptRunner.run(script, timeout: 120) }
+        catch { sweepQuietly(); try? FileManager.default.removeItem(at: pptxURL); throw error }
+        if !videos.isEmpty {
+            var videoNotes: [String] = []
+            for v in videos {
+                do {
+                    _ = try KeynoteBridge.addVideo(documentPath: out, slideIndex: v.slide, videoPath: v.node.videoPath!, x: v.node.frame.x, y: v.node.frame.y, width: v.node.frame.w, height: v.node.frame.h, autoplay: false, loop: v.node.loop, volume: v.node.volume)
+                } catch { videoNotes.append("slide \(v.slide): \(error)") }
+            }
+            let finish = """
+            tell \(KeynoteApp.ref)
+                set d to my kn_find(\(AS.str(out)))
+                if d is missing value then set d to my kn_front()
+                \(finishLines)
+            end tell
+            """
+            do { slideCount = try AppleScriptRunner.run(finish, timeout: 120) } catch { sweepQuietly(); throw error }
+            result["videos_added"] = videos.count - videoNotes.count
+            if !videoNotes.isEmpty { result["video_errors"] = videoNotes }
+        }
         timings["keynote"] = ms(t4)
         if !options.keepPPTX { try? FileManager.default.removeItem(at: pptxURL) } else { result["pptx"] = pptxURL.path }
 
@@ -121,6 +158,9 @@ enum DeckBuilder {
         timings["total"] = ms(t0); result["timings_ms"] = timings
         return pretty(result)
     }
+
+    /// Close any leftover import documents (named kmcp-…) after a failure; never touches the user's own documents.
+    static func sweepQuietly() { _ = try? AppleScriptRunner.run("tell \(KeynoteApp.ref) to my kn_sweep()", timeout: 8) }
 
     static func pretty(_ o: Any) -> String {
         guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]), let s = String(data: d, encoding: .utf8) else { return "\(o)" }

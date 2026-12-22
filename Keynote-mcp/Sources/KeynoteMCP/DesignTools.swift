@@ -5,7 +5,7 @@ import AppKit
 
 /// Design-and-hygiene tools: build whole styled decks in one call, lint them, manage open documents, diagnose setup.
 enum DesignTools {
-    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "doctor"]
+    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "doctor", "list_layouts", "set_slide_layout"]
 
     private static func prop(_ type: String, _ d: String) -> Value { .object(["type": .string(type), "description": .string(d)]) }
     private static func schema(_ p: [String: Value], required: [String] = []) -> Value {
@@ -29,7 +29,8 @@ enum DesignTools {
     Nodes (type is inferred): 
      text   {"text":"Hello" | ["para 1","para 2"] | [[{"text":"a","color":"$accent","bold":true},{"text":" b"}]], "size":"title|heading|subtitle|body|label|caption|micro"|number, "weight":"bold","color":"$text","align":"left|center|right","valign":"top|middle|bottom","font":"heading|body|Name","lineHeight":1.1,"tracking":2,"upper":true,"autofit":true,"maxLines":2}
      shape  {"shape":"rect|roundRect|ellipse|pill|circle","fill":"$surface"|{gradient},"stroke":"$line","strokeWidth":1,"radius":24|"md","opacity":1,"shadow":true, "text":"label"}
-     image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}
+     image  {"image":"/abs/path.png","fit":"cover|contain","radius":28,"focus":[0.5,0.3],"alt":"description"}   (animated .gif files stay animated)
+     video  {"video":"/abs/clip.mp4","w":960,"loop":true,"volume":0}   (.mov/.mp4/.m4v; sized like an image by the clip's aspect ratio; starts on click, Keynote cannot script autoplay)
      stack  {"dir":"v|h","gap":16,"padding":[24,32],"align":"stretch","justify":"between","children":[...], plus shape styling: fill, stroke, radius, shadow}   (a card = a styled stack)
      grid   {"cols":3 | "minCell":320,"gap":24,"rowHeight":"fill"|number,"children":[...]}
      layer  {"children":[...]}   absolute positioning: children use x,y,w,h
@@ -54,7 +55,7 @@ enum DesignTools {
              description: "Instantly lay out a deck spec and return design problems (text overflow, overlaps, contrast, tiny type, off-slide, missing images/fonts) without touching Keynote. Use it to iterate on a design before building.",
              inputSchema: schema(["spec": prop("object", "The deck spec."), "spec_path": prop("string", "Path to a spec .json file.")])),
         Tool(name: "convert_to_keynote",
-             description: "Import a .pptx (or .ppt, .pdf Keynote can open) and save it as a .key file.",
+             description: "Import a .pptx/.ppt/.potx/.odp and save it as a .key. Checks the file first and says exactly what is wrong (damaged, not really a pptx, HTML download, empty). Speaker notes, which make Keynote refuse some pptx files, are removed for the import and restored as presenter notes.",
              inputSchema: schema(["input_path": prop("string", "Path of the file to import."), "output_path": prop("string", "Where to save the .key."), "keep_open": prop("boolean", "Leave it open in Keynote. Default false.")], required: ["input_path", "output_path"])),
         Tool(name: "list_presentations",
              description: "List the documents currently open in Keynote (name, path, slide count).",
@@ -62,6 +63,12 @@ enum DesignTools {
         Tool(name: "close_presentation",
              description: "Close an open presentation. Edits made by this server are already saved, so closing is safe.",
              inputSchema: schema(["document_path": prop("string", "Path of the .key to close."), "save": prop("boolean", "Save before closing. Default false (the tools save after every edit).")], required: ["document_path"])),
+        Tool(name: "list_layouts",
+             description: "List the slide layouts (Keynote's 'masters') in a presentation's theme, with what each holds, and which layout each slide uses. Use the names with add_slide and set_slide_layout.",
+             inputSchema: schema(["document_path": prop("string", "Path of the .key.")], required: ["document_path"])),
+        Tool(name: "set_slide_layout",
+             description: "Change the layout (master) of an existing slide, e.g. 'Title & Photo', 'Section', 'Blank'. Unknown names return the list of valid ones. Existing text is kept where the new layout has a matching placeholder.",
+             inputSchema: schema(["document_path": prop("string", "Path of the .key."), "slide_index": prop("integer", "1-based slide number."), "layout": prop("string", "Layout name, from list_layouts.")], required: ["document_path", "slide_index", "layout"])),
         Tool(name: "doctor",
              description: "Check the setup: which Keynote is targeted, whether macOS lets this app control it, round-trip speed, and what to fix. Run this first when something fails.",
              inputSchema: schema([:]))
@@ -82,6 +89,8 @@ enum DesignTools {
         case "convert_to_keynote": return try convert(args)
         case "list_presentations": return try listPresentations()
         case "close_presentation": return try close(args)
+        case "list_layouts": return try listLayouts(args)
+        case "set_slide_layout": return try setLayout(args)
         case "doctor": return doctor()
         default: throw DispatchError.unknownTool(name)
         }
@@ -109,17 +118,18 @@ enum DesignTools {
         let input = try Paths.existing(inp, what: "Input file")
         let out = try Paths.output(outp, ext: "key")
         let keep = bool(args, "keep_open") ?? false
-        let ext = (input as NSString).pathExtension
         let tmpName = "kmcp-" + UUID().uuidString.prefix(8).lowercased()
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(tmpName + "." + ext)
-        try FileManager.default.copyItem(atPath: input, toPath: tmp.path)
-        defer { try? FileManager.default.removeItem(at: tmp) }
+        let work = FileManager.default.temporaryDirectory
+        let prep = try PPTXImport.prepare(input: input, workDir: work, baseName: tmpName)
+        defer { try? FileManager.default.removeItem(atPath: prep.path); if let d = prep.dir { try? FileManager.default.removeItem(at: d) } }
         try? FileManager.default.removeItem(atPath: out)
+        let notesLines = prep.notes.sorted { $0.key < $1.key }.map { "try\n set presenter notes of slide \($0.key) of d to \(AS.str($0.value))\n end try" }.joined(separator: "\n")
         let script = """
         tell \(KeynoteApp.ref)
             set old to my kn_find(\(AS.str(out)))
             if old is not missing value then close old saving no
-            open (POSIX file \(AS.str(tmp.path)))
+            my kn_sweep()
+            open (POSIX file \(AS.str(prep.path)))
             set d to missing value
             repeat 200 times
                 repeat with i from 1 to (count of documents)
@@ -128,17 +138,73 @@ enum DesignTools {
                 if d is not missing value then exit repeat
                 delay 0.1
             end repeat
-            if d is missing value then error "Keynote could not import this file. Open it in Keynote by hand to see what it objects to (often a dialog about fonts or unsupported content)."
-            save d in POSIX file \(AS.str(out))
-            set d to my kn_find(\(AS.str(out)))
-            if d is missing value then set d to my kn_front()
-            set n to (count of slides of d) as text
-            \(keep ? "" : "close d saving no")
-            return n
+            if d is missing value then error "Keynote refused this file even though it is a valid .pptx. Likely causes: a very new PowerPoint-only feature, a password, or a corrupt embedded video or font. Try re-saving it from PowerPoint as .pptx (not Strict Open XML), or remove embedded media."
+            try
+                \(notesLines)
+                save d in POSIX file \(AS.str(out))
+                set d to my kn_find(\(AS.str(out)))
+                if d is missing value then set d to my kn_front()
+                set n to (count of slides of d) as text
+                \(keep ? "" : "close d saving no")
+                return n
+            on error em number en
+                try
+                    close d saving no
+                end try
+                error em number en
+            end try
         end tell
         """
-        let n = try AppleScriptRunner.run(script, timeout: 120)
-        return "Converted to \(out) (\(n) slides)"
+        let n: String
+        do { n = try AppleScriptRunner.run(script, timeout: 120) } catch { DeckBuilder.sweepQuietly(); throw error }
+        var msg = "Converted to \(out) (\(n) slides)"
+        if prep.strippedNotes { msg += "; speaker notes restored on \(prep.notes.count) slide(s)" }
+        return msg
+    }
+
+    private static func int(_ a: [String: Value], _ k: String) -> Int? { if case .int(let i)? = a[k] { return i }; if case .double(let d)? = a[k] { return Int(d) }; return nil }
+
+    private static func listLayouts(_ args: [String: Value]) throws -> String {
+        guard let p = str(args, "document_path") else { throw DispatchError.missingArgument("document_path") }
+        let script = """
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(p, what: "Presentation"))))
+            set out to "LAYOUTS" & linefeed
+            repeat with l in slide layouts of kDoc
+                set out to out & (name of l) & "\\t" & (count of iWork items of l) & linefeed
+            end repeat
+            set out to out & "SLIDES" & linefeed
+            repeat with i from 1 to (count of slides of kDoc)
+                set out to out & i & "\\t" & (name of base layout of slide i of kDoc) & linefeed
+            end repeat
+            return out
+        end tell
+        """
+        let raw = try AppleScriptRunner.run(script, timeout: 30)
+        var layouts: [String] = [], slides: [String] = [], mode = ""
+        for line in raw.split(separator: "\n").map(String.init) {
+            if line == "LAYOUTS" || line == "SLIDES" { mode = line; continue }
+            let c = line.components(separatedBy: "\t")
+            if mode == "LAYOUTS", c.count >= 2 { layouts.append("  \(c[0])  (\(c[1]) placeholder/shape items)") }
+            if mode == "SLIDES", c.count >= 2 { slides.append("  \(c[0]): \(c[1])") }
+        }
+        return "Layouts available in this theme:\n" + layouts.joined(separator: "\n") + "\n\nLayout used by each slide:\n" + slides.joined(separator: "\n")
+    }
+
+    private static func setLayout(_ args: [String: Value]) throws -> String {
+        guard let p = str(args, "document_path"), let idx = int(args, "slide_index"), let name = str(args, "layout") else { throw DispatchError.missingArgument("document_path / slide_index / layout") }
+        let script = """
+        tell \(KeynoteApp.ref)
+            set kDoc to my kn_open(\(AS.str(try Paths.existing(p, what: "Presentation"))))
+            if \(idx) < 1 or \(idx) > (count of slides of kDoc) then error "Slide \(idx) does not exist; the deck has " & (count of slides of kDoc) & " slide(s)."
+            set lay to my kn_layout(kDoc, \(AS.str(name)))
+            set base layout of slide \(idx) of kDoc to lay
+            save kDoc
+            return name of base layout of slide \(idx) of kDoc
+        end tell
+        """
+        let now = try AppleScriptRunner.run(script, timeout: 30)
+        return "Slide \(idx) now uses layout '\(now)'."
     }
 
     private static func listPresentations() throws -> String {

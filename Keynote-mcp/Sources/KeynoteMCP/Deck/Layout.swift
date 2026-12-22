@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import AppKit
 import ImageIO
 
@@ -56,6 +57,19 @@ enum ImageInfo {
         if let o = props[kCGImagePropertyOrientation] as? Int, o >= 5 { swap(&w, &h) }
         cache[path] = (w, h)
         return (w, h)
+    }
+}
+
+// MARK: - Video sizes
+
+enum VideoInfo {
+    static func aspect(_ path: String) -> Double? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        guard let t = asset.tracks(withMediaType: .video).first else { return nil }
+        let sz = t.naturalSize.applying(t.preferredTransform)
+        let w = abs(sz.width), h = abs(sz.height)
+        return h > 0 ? Double(w / h) : nil
     }
 }
 
@@ -291,11 +305,22 @@ struct LayoutEngine {
         n.children.forEach(fitText)
     }
 
-    func resolveBackdrop(_ n: Node, backdrop: RGBA) {
-        n.bgBehind = backdrop
-        var next = backdrop
-        if let f = n.fill { let c = f.representative; next = c.a < 1 ? c.over(backdrop) : c }
-        if n.opacity < 1, n.fill != nil { next = RGBA(r: next.r, g: next.g, b: next.b).over(backdrop) }
-        n.children.forEach { resolveBackdrop($0, backdrop: next) }
+    /// What each element sits on, for the contrast check: the slide, the fills of its containers, its own fill (if it carries text),
+    /// and the fills of earlier siblings that paint underneath it (layers). A picture underneath makes the backdrop unknowable.
+    func resolveBackdrop(_ n: Node, backdrop: RGBA, unknown: Bool = false) {
+        var own = backdrop
+        if let f = n.fill { let c = f.representative; own = c.a < 1 ? c.over(backdrop) : c }
+        if n.opacity < 1, n.fill != nil { own = RGBA(r: own.r, g: own.g, b: own.b).over(backdrop) }
+        n.bgBehind = (n.text != nil && n.fill != nil) ? own : backdrop
+        n.bgUnknown = unknown && !(n.text != nil && n.fill != nil && (n.fill?.representative.a ?? 0) >= 1)
+        for (i, c) in n.children.enumerated() {
+            var b = own, unk = unknown
+            let cx = c.frame.x + c.frame.w / 2, cy = c.frame.y + c.frame.h / 2
+            for sib in n.children[..<i] where sib.frame.x <= cx && cx <= sib.frame.maxX && sib.frame.y <= cy && cy <= sib.frame.maxY {
+                if sib.type == "image" { unk = true }
+                else if let f = sib.fill { let col = f.representative; b = col.a < 1 ? col.over(b) : col; unk = false }
+            }
+            resolveBackdrop(c, backdrop: b, unknown: unk)
+        }
     }
 }

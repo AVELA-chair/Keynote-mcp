@@ -74,12 +74,12 @@ enum ToolDispatcher {
             let y = optionalDouble(args, key: "y")
             let width = optionalDouble(args, key: "width")
             let height = optionalDouble(args, key: "height")
-            let autoplay = optionalString(args, key: "autoplay") == "true"
-            let loop = optionalString(args, key: "loop") == "true"
+            func flag(_ k: String) -> Bool { if case .bool(let b)? = args[k] { return b }; return ["true", "yes", "1"].contains((optionalString(args, key: k) ?? "").lowercased()) }
             return try KeynoteBridge.addVideo(
                 documentPath: docPath, slideIndex: slideIndex, videoPath: videoPath,
                 x: x, y: y, width: width, height: height,
-                autoplay: autoplay, loop: loop
+                autoplay: flag("autoplay"), loop: flag("loop"),
+                volume: optionalDouble(args, key: "volume").map { Int($0) }
             )
 
         case ToolName.add3DObject:

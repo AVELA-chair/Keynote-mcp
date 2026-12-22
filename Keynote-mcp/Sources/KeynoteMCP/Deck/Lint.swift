@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 struct Issue: Encodable {
     var level: String       // error | warn
@@ -28,6 +29,14 @@ struct DeckLinter {
                     }
                 }
                 if n.type == "image", let p = n.imagePath, ImageInfo.size(Paths.normalize(p)) == nil { add("error", n, "image not found or unreadable: \(p)") }
+                if n.type == "image", n.radius > 0, let p = n.imagePath, p.lowercased().hasSuffix(".gif"),
+                   let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: Paths.normalize(p)) as CFURL, nil), CGImageSourceGetCount(src) > 1 {
+                    add("warn", n, "animated GIF: Keynote plays it as a movie and ignores rounded corners, so \"radius\" has no effect here")
+                }
+                if let v = n.videoPath {
+                    if !FileManager.default.fileExists(atPath: Paths.normalize(v)) { add("error", n, "video not found: \(v)") }
+                    else if !["mov", "mp4", "m4v"].contains((v as NSString).pathExtension.lowercased()) { add("error", n, "Keynote plays .mov, .mp4 and .m4v video; convert '\((v as NSString).lastPathComponent)' first") }
+                }
                 if let t = n.text {
                     words += t.plain.split { $0.isWhitespace }.count
                     if fontsChecked.insert(t.font).inserted && !TextMetrics.fontInstalled(t.font) {
@@ -41,9 +50,11 @@ struct DeckLinter {
                     if pt < 14 { add("error", n, "type is \(Int(pt))pt (on a 1080-high slide). Below 14pt is unreadable when projected") }
                     else if pt < 22 { add("warn", n, "type is \(Int(pt))pt (on a 1080-high slide). Projected slides read best at 24pt or more") }
                     let fg = RGBA(r: t.color.r, g: t.color.g, b: t.color.b, a: t.color.a).over(n.bgBehind)
+                    if n.bgUnknown { /* text over a picture: contrast can't be computed */ } else {
                     let cr = RGBA.contrast(fg, n.bgBehind)
                     let need = (pt >= 24 || (t.bold && pt >= 19)) ? 3.0 : 4.5
                     if cr < need { add(cr < 2.2 ? "error" : "warn", n, String(format: "contrast %.1f:1 against its background (needs %.1f:1)", cr, need)) }
+                    }
                     let edge = 0.025 * min(canvas.w, canvas.h)
                     if n.frame.x < edge || n.frame.y < edge || n.frame.maxX > canvas.w - edge || n.frame.maxY > canvas.h - edge {
                         if n.frame.x >= -1 && n.frame.maxX <= canvas.w + 1 { add("warn", n, "text sits within \(Int(edge))pt of the slide edge; leave a safe margin") }

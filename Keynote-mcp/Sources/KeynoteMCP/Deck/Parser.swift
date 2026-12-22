@@ -154,7 +154,8 @@ struct DeckParser {
     func node(_ d: [String: Any], path: String) throws -> Node {
         var type = (d["type"] as? String)?.lowercased() ?? ""
         if type.isEmpty {
-            if d["image"] != nil { type = "image" }
+            if d["video"] != nil { type = "video" }
+            else if d["image"] != nil { type = "image" }
             else if d["rows"] != nil { type = "table" }
             else if d["children"] != nil { type = "stack" }
             else if d["text"] != nil { type = "text" }
@@ -166,6 +167,16 @@ struct DeckParser {
             if type == "row" || type == "hstack" { d2["dir"] = "h" }
             if type == "column" || type == "vstack" { d2["dir"] = "v" }
             return try node(d2, path: path)
+        }
+        if type == "video" {
+            guard let vp = (d["video"] ?? d["src"] ?? d["path"]) as? String else { throw SpecError(path: path + ".video", message: "video elements need a \"video\" file path (.mov, .mp4 or .m4v)") }
+            var d2 = d; d2["type"] = "image"; d2["image"] = vp
+            let n = try node(d2, path: path)
+            n.imagePath = nil; n.videoPath = vp; n.fit = "contain"
+            n.loop = (d["loop"] as? Bool) ?? true
+            n.volume = Int(num(d["volume"] as Any) ?? 0)
+            if n.aspect == nil { n.aspect = VideoInfo.aspect(Paths.normalize(vp)) }
+            return n
         }
         if type == "table" { return try tableNode(d, path: path) }
         guard ["text", "shape", "image", "stack", "grid", "layer", "spacer"].contains(type) else {

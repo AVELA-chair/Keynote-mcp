@@ -9,7 +9,12 @@ enum AppleScriptError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .executionFailed(let msg): return "AppleScript error: \(msg)"
+        case .executionFailed(let msg):
+            // Messages we raised ourselves (error "...") arrive as "<file>:n:n: execution error: TEXT (-2700)"; show just TEXT
+            if msg.contains("execution error: "), msg.hasSuffix("(-2700)"), let r = msg.range(of: "execution error: ") {
+                return String(msg[r.upperBound...].dropLast(7)).trimmingCharacters(in: .whitespaces)
+            }
+            return "AppleScript error: \(msg)"
         case .noResult: return "AppleScript returned no result"
         }
     }
@@ -98,22 +103,27 @@ enum KeynoteBridge {
     /// Create a new Keynote presentation with an optional theme.
     /// Returns the file path of the new document.
     static func createPresentation(title: String, theme: String?, outputPath: String) throws -> String {
-        let dir = (outputPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-
+        let outputPath = try Paths.output(outputPath, ext: "key")
         let themeLine: String
         if let theme = theme, !theme.isEmpty {
             themeLine = "set the document theme of newDoc to theme \(AS.str(theme))"
         } else {
             themeLine = ""
         }
-
+        // if anything fails after the document exists, close it so no unsaved "Untitled" deck is left behind
         let script = """
         tell \(KeynoteApp.ref)
             set newDoc to make new document with properties {name:\(AS.str(title))}
-            \(themeLine)
-            save newDoc in POSIX file \(AS.str(outputPath))
-            return POSIX path of (file of newDoc as alias)
+            try
+                \(themeLine)
+                save newDoc in POSIX file \(AS.str(outputPath))
+                return POSIX path of (file of newDoc as alias)
+            on error em number en
+                try
+                    close newDoc saving no
+                end try
+                error em number en
+            end try
         end tell
         """
         let path = try AppleScriptRunner.run(script)
@@ -123,7 +133,7 @@ enum KeynoteBridge {
     /// Add a slide at a given position (1-based). Layout can be "Title & Content", "Blank", etc.
     static func addSlide(documentPath: String, position: Int?, layout: String?) throws -> String {
         let positionLine = position.map { "at slide \($0)" } ?? ""
-        let layoutLine = layout.map { "set base layout of newSlide to slide layout \(AS.str($0))" } ?? ""
+        let layoutLine = layout.map { "set base layout of newSlide to my kn_layout(kDoc, \(AS.str($0)))" } ?? ""
 
         let script = """
         tell \(KeynoteApp.ref)
@@ -227,7 +237,19 @@ enum KeynoteBridge {
         else if let i = NSImage(contentsOfFile: img) { image = i }
         else { throw KeynoteMCPError("Can't read image: \(imagePath)") }
 
-        // save the clipboard, put the picture on it, restore afterwards
+        let geom = [
+            x.flatMap { px in y.map { py in "set position of itm to {\(AS.num(px)), \(AS.num(py))}" } },
+            width.map { "set width of itm to \(AS.num($0))" },
+            height.map { "set height of itm to \(AS.num($0))" }
+        ].compactMap { $0 }.joined(separator: "\n")
+        try pasteMedia(doc: doc, slideIndex: slideIndex, what: "image", tries: 25, put: { $0.writeObjects([image]) }, afterPaste: geom)
+        return "Image added to slide \(slideIndex)"
+    }
+
+    /// Put media on the clipboard, paste it into a slide through Edit > Paste (Keynote's `make new image/movie` silently does nothing),
+    /// wait until the item count grows, run `afterPaste` (AppleScript that sees `itm` and `kDoc`), save, and restore the user's clipboard.
+    static func pasteMedia(doc: String, slideIndex: Int, what: String, tries: Int, put: (NSPasteboard) -> Bool, afterPaste: String) throws {
+        guard slideIndex >= 1 else { throw KeynoteMCPError("slide_index starts at 1.") }
         let pb = NSPasteboard.general
         let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
             item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
@@ -240,13 +262,7 @@ enum KeynoteBridge {
             if !items.isEmpty { pb.writeObjects(items) }
         }
         pb.clearContents()
-        guard pb.writeObjects([image]) else { throw KeynoteMCPError("Could not place the image on the clipboard.") }
-
-        let geom = [
-            x.flatMap { px in y.map { py in "set position of itm to {\(AS.num(px)), \(AS.num(py))}" } },
-            width.map { "set width of itm to \(AS.num($0))" },
-            height.map { "set height of itm to \(AS.num($0))" }
-        ].compactMap { $0 }.joined(separator: "\n")
+        guard put(pb) else { throw KeynoteMCPError("Could not place the \(what) on the clipboard.") }
         let script = """
         tell \(KeynoteApp.ref)
             activate
@@ -263,7 +279,7 @@ enum KeynoteBridge {
                     click menu item "Paste" of menu "Edit" of menu bar 1
                 end tell
             end tell
-            repeat 25 times
+            repeat \(tries) times
                 delay 0.12
                 tell \(KeynoteApp.ref) to set n1 to count of iWork items of slide \(slideIndex) of kDoc
                 if n1 > n0 then
@@ -273,18 +289,19 @@ enum KeynoteBridge {
             end repeat
             if ok then exit repeat
         end repeat
-        if not ok then error "Keynote did not paste the image. Keep Keynote in front, and make sure your terminal has Accessibility permission (System Settings > Privacy & Security > Accessibility)."
+        if not ok then error "Keynote did not paste the \(what). Keep Keynote in front, and make sure your terminal has Accessibility permission (System Settings > Privacy & Security > Accessibility)."
         tell \(KeynoteApp.ref)
             set itm to iWork item n1 of slide \(slideIndex) of kDoc
-            \(geom)
+            \(afterPaste)
             save kDoc
         end tell
         """
-        try AppleScriptRunner.run(script, timeout: 40)
-        return "Image added to slide \(slideIndex)"
+        try AppleScriptRunner.run(script, timeout: 40 + Double(tries) * 0.2)
     }
 
     /// Add a video (MOV, MP4) to a slide with optional position, size, and playback settings.
+    /// Add a video. `make new movie` silently does nothing in Keynote, so the file goes through the clipboard like images do.
+    /// Keynote exposes no autoplay property, so `autoplay` cannot be honoured; the movie starts on click or via a build.
     static func addVideo(
         documentPath: String,
         slideIndex: Int,
@@ -292,36 +309,28 @@ enum KeynoteBridge {
         x: Double?, y: Double?,
         width: Double?, height: Double?,
         autoplay: Bool,
-        loop: Bool
+        loop: Bool,
+        volume: Int? = nil
     ) throws -> String {
-        let posProps: String
-        if let x = x, let y = y, let w = width, let h = height {
-            posProps = "position:{x:\(Int(x)), y:\(Int(y))}, width:\(Int(w)), height:\(Int(h))"
-        } else {
-            // Default: centered, 16:9 at comfortable size
-            posProps = "position:{x:160, y:90}, width:960, height:540"
+        let video = try Paths.existing(videoPath, what: "Video")
+        let doc = try Paths.existing(documentPath, what: "Presentation")
+        let ext = (video as NSString).pathExtension.lowercased()
+        guard ["mov", "mp4", "m4v"].contains(ext) else {
+            throw KeynoteMCPError("Keynote plays .mov, .mp4 and .m4v video. '\(ext.isEmpty ? "(no extension)" : "." + ext)' is not one of those; convert it first (for example with: ffmpeg -i in.\(ext) out.mp4). For animated GIFs use build_deck, which keeps them animated.")
         }
-
-        let autoplayStr = autoplay ? "true" : "false"
-        let loopStr = loop ? "true" : "false"
-
-        let script = """
-        tell \(KeynoteApp.ref)
-            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
-            tell kDoc
-                tell slide \(slideIndex)
-                    set vid to make new movie with properties {\(posProps)}
-                    set file of vid to POSIX file \(AS.str(videoPath))
-                    set autoplay of vid to \(autoplayStr)
-                    set loop of vid to \(loopStr)
-                end tell
-            end tell
-            save kDoc
-        end tell
-        """
-        try AppleScriptRunner.run(script)
-        let playback = "autoplay:\(autoplay) loop:\(loop)"
-        return "Video added to slide \(slideIndex) (\(playback))"
+        let slide = slideIndex
+        var geom: [String] = []
+        if let x, let y { geom.append("set position of itm to {\(AS.num(x)), \(AS.num(y))}") }
+        if let width { geom.append("set width of itm to \(AS.num(width))") }
+        if let height { geom.append("set height of itm to \(AS.num(height))") }
+        geom.append("set mv to movie (count of movies of slide \(slide) of kDoc) of slide \(slide) of kDoc")
+        geom.append("set repetition method of mv to \(loop ? "loop" : "none")")
+        if let volume { geom.append("set movie volume of mv to \(max(0, min(100, volume)))") }
+        let url = URL(fileURLWithPath: video)
+        try pasteMedia(doc: doc, slideIndex: slide, what: "video", tries: 120, put: { $0.writeObjects([url as NSURL]) }, afterPaste: geom.joined(separator: "\n"))
+        var msg = "Video added to slide \(slide) (loop: \(loop)\(volume.map { ", volume: \($0)" } ?? ""))."
+        if autoplay { msg += " Keynote's scripting has no autoplay setting, so it starts on click; set Start Movie > Automatically in Keynote's Movie inspector if you need that." }
+        return msg
     }
 
     /// Set the theme of an existing presentation.
@@ -1213,20 +1222,24 @@ enum KeynoteBridge {
     /// Use this after a batch of edits, especially when the file lives in a
     /// cloud-synced folder (Box, Dropbox, iCloud) where implicit `save` can fail silently.
     static func savePresentation(documentPath: String) throws -> String {
+        let path = try Paths.existing(documentPath, what: "Presentation")
+        // A plain save keeps Keynote's idea of the file in step with the disk. `save doc in <its own path>` is a Save As onto itself:
+        // Keynote then sees its own write as an outside change and the NEXT save raises a modal "file has been changed by another application".
+        // Saving by path is only the fallback, for a file that refuses a plain save (for example a cloud-synced one).
         let script = """
         tell \(KeynoteApp.ref)
-            set kDoc to my kn_open(\(AS.str(try Paths.existing(documentPath, what: "Presentation"))))
-            set theDoc to kDoc
-            -- Save explicitly to the original POSIX path to bypass cloud-sync locks
-            save theDoc in POSIX file \(AS.str(documentPath))
-            return "saved"
+            set kDoc to my kn_open(\(AS.str(path)))
+            try
+                save kDoc
+                return "saved"
+            on error
+                save kDoc in POSIX file \(AS.str(path))
+                return "saved by path"
+            end try
         end tell
         """
         let result = try AppleScriptRunner.run(script)
-        if result.contains("saved") {
-            return "Saved successfully to \(documentPath)"
-        }
-        return "Save completed (result: \(result))"
+        return result == "saved by path" ? "Saved to \(path) (by path, because a plain save was refused)" : "Saved successfully to \(path)"
     }
 
     /// Save the document to a NEW local path (use this to escape cloud-sync issues).

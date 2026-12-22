@@ -147,6 +147,10 @@ final class Node {
     var textInset = Insets()
     // image
     var imagePath: String?
+    var videoPath: String?              // a "video" node: a placeholder frame, filled with a real movie after import
+    var loop = true
+    var volume = 0
+    var bgUnknown = false               // true when a picture sits behind this text, so contrast can't be judged
     var fit = "cover"                   // cover | contain
     var focus = (x: 0.5, y: 0.5)
     var alt: String?
