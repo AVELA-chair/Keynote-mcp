@@ -5,7 +5,7 @@ import AppKit
 
 /// Design-and-hygiene tools: build whole styled decks in one call, lint them, manage open documents, diagnose setup.
 enum DesignTools {
-    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "list_animations", "doctor", "list_layouts", "set_slide_layout"]
+    static let names: Set<String> = ["build_deck", "lint_deck", "convert_to_keynote", "list_presentations", "close_presentation", "list_animations", "animate_deck", "doctor", "list_layouts", "set_slide_layout"]
 
     private static func prop(_ type: String, _ d: String) -> Value { .object(["type": .string(type), "description": .string(d)]) }
     private static func schema(_ p: [String: Value], required: [String] = []) -> Value {
@@ -77,6 +77,18 @@ enum DesignTools {
         Tool(name: "list_animations",
              description: "List the build animations in a saved .key: per slide, in play order, with effect, trigger (on click / with previous / after previous), duration and delay. Reads the saved file, so it shows what was saved. Animations are created with the \"anim\" field in build_deck specs.",
              inputSchema: schema(["document_path": prop("string", "Path of the .key.")], required: ["document_path"])),
+        Tool(name: "animate_deck",
+             description: "Add entrance animations to a whole EXISTING .pptx deck in one call, saved as a new .key or .pptx. Titles and anything in the header band stay on screen; a card builds together with everything on it; a number or bullet builds with its text; the rest follows in reading order. Slides that already animate are left alone unless replace_existing is true. The input file is not changed. To animate a .key, export it to .pptx first. New decks should use the \"anim\" field of build_deck instead.",
+             inputSchema: schema([
+                "input_path": prop("string", "The .pptx/.potx to animate."),
+                "output_path": prop("string", "Where to save: .key (converted with Keynote, speaker notes kept) or .pptx."),
+                "effect": prop("string", "fade (default), appear, wipe, fly, zoom, blinds, iris, pivot, flip, drop, spin, pop, expand."),
+                "trigger": prop("string", "click (default): one click per item. after: items play by themselves one after another."),
+                "duration": prop("number", "Seconds per item. Default 0.5."),
+                "keep_top": prop("number", "Fraction of the slide height treated as the title area, never animated. Default 0.2."),
+                "replace_existing": prop("boolean", "Replace animations slides already have. Default false."),
+                "keep_open": prop("boolean", "Leave the .key open in Keynote. Default false.")
+             ], required: ["input_path", "output_path"])),
         Tool(name: "doctor",
              description: "Check the setup: which Keynote is targeted, whether macOS lets this app control it, round-trip speed, and what to fix. Run this first when something fails.",
              inputSchema: schema([:]))
@@ -96,6 +108,7 @@ enum DesignTools {
             o.dryRun = (name == "lint_deck") || (bool(args, "dry_run") ?? false)
             return try DeckBuilder.build(spec: raw, options: o)
         case "convert_to_keynote": return try convert(args)
+        case "animate_deck": return try animateDeck(args)
         case "list_presentations": return try listPresentations()
         case "close_presentation": return try close(args)
         case "list_layouts": return try listLayouts(args)
@@ -173,6 +186,45 @@ enum DesignTools {
         if prep.strippedNotes { msg += "; speaker notes restored on \(prep.notes.count) slide(s)" }
         return msg
     }
+
+    private static func animateDeck(_ args: [String: Value]) throws -> String {
+        guard let inp = str(args, "input_path"), let outp = str(args, "output_path") else { throw DispatchError.missingArgument("input_path / output_path") }
+        let input = try Paths.existing(inp, what: "Input file")
+        guard ["pptx", "potx"].contains((input as NSString).pathExtension.lowercased()) else {
+            throw KeynoteMCPError("animate_deck reads .pptx or .potx. For a .key, use export_presentation to make a .pptx first.")
+        }
+        let ext = (outp as NSString).pathExtension.lowercased() == "pptx" ? "pptx" : "key"
+        let out = try Paths.output(outp, ext: ext)
+        if out == input { throw KeynoteMCPError("output_path must differ from input_path, so the original stays as it was.") }
+
+        var o = AnimateDeck.Options()
+        var anim: [String: Any] = ["effect": str(args, "effect") ?? "fade", "on": str(args, "trigger") ?? "click"]
+        if let d = num(args, "duration") { anim["duration"] = d }
+        guard let spec = try AnimParser.parse(anim, path: "animate_deck") else { throw KeynoteMCPError("effect 'none' would add nothing.") }
+        o.spec = spec
+        if let k = num(args, "keep_top") {
+            guard k >= 0, k < 1 else { throw KeynoteMCPError("keep_top is a fraction of the slide height, from 0 up to 1.") }
+            o.keepTop = k
+        }
+        o.replace = bool(args, "replace_existing") ?? false
+
+        let pptx = ext == "pptx" ? out : FileManager.default.temporaryDirectory.appendingPathComponent("kmcp-animated-" + UUID().uuidString.prefix(8).lowercased() + ".pptx").path
+        defer { if ext == "key" { try? FileManager.default.removeItem(atPath: pptx) } }
+        let reports = try AnimateDeck.animate(input: input, output: pptx, options: o)
+
+        var lines: [String] = []
+        if ext == "key" {
+            var c: [String: Value] = ["input_path": .string(pptx), "output_path": .string(out)]
+            if let k = args["keep_open"] { c["keep_open"] = k }
+            lines.append(try convert(c))
+        } else {
+            lines.append("Saved \(out)")
+        }
+        lines.append("Animated \(reports.filter { $0.steps > 0 }.count) of \(reports.count) slide(s). Steps per slide: " + reports.map { "\($0.index):\($0.skipped ?? String($0.steps))" }.joined(separator: ", "))
+        return lines.joined(separator: "\n")
+    }
+
+    private static func num(_ a: [String: Value], _ k: String) -> Double? { if case .double(let d)? = a[k] { return d }; if case .int(let i)? = a[k] { return Double(i) }; return nil }
 
     private static func int(_ a: [String: Value], _ k: String) -> Int? { if case .int(let i)? = a[k] { return i }; if case .double(let d)? = a[k] { return Int(d) }; return nil }
 

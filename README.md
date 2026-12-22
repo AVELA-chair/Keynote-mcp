@@ -61,7 +61,7 @@ Manual connection for any client: `claude mcp add keynote-mcp -- /path/to/keynot
 | Variable | Effect |
 |---|---|
 | `KEYNOTE_MCP_APP=free\|creator\|<bundle id>` | Which Keynote to drive when both are installed. Default: the free one. |
-| `KEYNOTE_MCP_TOOLS=core\|full\|core,add_video,...` | Which tools the server advertises. Default `core` (31 tools, about 4,400 tokens). `full` advertises all 76 (about 11,000 tokens). Extra names are added to core. Unadvertised tools still work if an agent calls them by name. |
+| `KEYNOTE_MCP_TOOLS=core\|full\|core,add_video,...` | Which tools the server advertises. Default `core` (33 tools, about 4,600 tokens). `full` advertises all 78 (about 11,200 tokens). Extra names are added to core. Unadvertised tools still work if an agent calls them by name. |
 | `KEYNOTE_MCP_DEBUG=1` | Saves the last generated AppleScript to `/tmp/keynote-mcp-last.applescript`. |
 
 ## Designing a deck
@@ -96,6 +96,7 @@ Put `"anim"` on any element in a `build_deck` spec. It is written into the slide
 - A card (stack, grid or layer) with `anim` appears as one group on one click.
 - Text with several paragraphs (`"One\nTwo\nThree"`) can reveal one paragraph per step with `"by":"paragraph"`; `"each":"click|with|after"` sets how paragraphs after the first start.
 - `list_animations` shows what a saved `.key` contains, per slide in play order.
+- `animate_deck` adds animations to a whole existing `.pptx` in one call and saves a `.key` or `.pptx`: titles stay put, cards build as one object, numbered and bulleted rows build together, and slides that already animate are skipped unless `replace_existing` is true. Check the result: the grouping is worked out from where shapes sit.
 - `add_build_animation` (one effect on an existing object) drives Keynote's Animate panel, so it needs Accessibility permission and fails with a clear error if the panel isn't found or Keynote and Keynote Creator Studio are both running.
 
 ## Layouts (masters) and importing

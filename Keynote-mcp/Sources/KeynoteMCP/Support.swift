@@ -212,7 +212,7 @@ enum ToolProfile {
         "add_slide", "delete_slide", "duplicate_slide", "list_layouts", "set_slide_layout",
         "set_slide_content", "set_presenter_notes", "add_text_box", "add_image", "replace_image",
         "set_object_position", "set_theme", "list_themes", "set_slide_transition",
-        "export_pdf", "export_images", "start_slideshow", "stop_slideshow", "list_animations"
+        "export_pdf", "export_images", "start_slideshow", "stop_slideshow", "list_animations", "animate_deck"
     ]
     /// KEYNOTE_MCP_TOOLS: "core" (default), "full", or "core,add_video,set_table_cell" to add named tools to core.
     static func filter(_ all: [Tool]) -> [Tool] {
